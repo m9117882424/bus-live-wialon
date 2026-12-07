@@ -20,7 +20,13 @@ async function login(page,password){await page.waitForSelector('input[autocomple
   await setInput(scanner,'#manualInput','999001');await scanner.click('#manualBtn');await scanner.waitForFunction(()=>!document.getElementById('pinBtn').classList.contains('ready'));
   await login(scanner,'SyntheticReset_2026');
   await scanner.click('#langBtn');assert.equal(await scanner.$eval('html',e=>e.lang),'tr');assert.equal(await scanner.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,'Mobile scanner overflows horizontally');
-  await scanner.click('#pinBtn');await textButton(scanner,/^(Выйти|Çıkış yap)$/);await scanner.waitForFunction(()=>!document.getElementById('pinBtn').classList.contains('ready'));
+  await scanner.click('#pinBtn');
+  const [logout]=await Promise.all([
+   scanner.waitForResponse(r=>r.url()===origin+'/bus/api/scanner/logout'&&r.request().method()==='POST'),
+   textButton(scanner,/^(Выйти|Çıkış yap)$/)
+  ]);
+  assert.equal(logout.status(),200);
+  await scanner.waitForFunction(()=>!document.getElementById('pinBtn').classList.contains('ready'));
   assert.equal(await scanner.evaluate(async()=>{const r=await fetch('/bus/api/scanner/session');return r.status}),401);
   await scanner.reload({waitUntil:'domcontentloaded'});await scanner.waitForSelector('input[autocomplete="username"]',{visible:true});
   assert.deepEqual(errors,[]);console.log('PASS: headless Chrome real admin/driver workflow and mobile layout');
