@@ -539,7 +539,7 @@ function render(){let t=texts[lang];document.documentElement.lang=lang;pinBtn.te
  el('installBtn').title=t.install;el('installBtn').setAttribute('aria-label',t.install);el('manualTitle').textContent=t.manual;el('manualBtn').textContent=t.manualButton;if(!el('installHint').hidden)el('installHint').textContent=installHelpText();
  renderOfflineStatus();
  renderQueue();
- if(!last){result.hidden=true;return}result.hidden=false;result.className='result '+(last.allowed?'good':['already_boarded','queued','recorded'].includes(last.reason)?'wait':'bad');el('resultTitle').textContent=last.allowed?t.allowed:(t[last.reason]||t.invalid);el('resultCard').textContent=last.card&&last.reason!=='offline'?t.card+' '+last.card:'';
+ if(!last){result.hidden=true;return}result.hidden=false;result.className='result '+(last.allowed?'good':['already_boarded','queued','recorded','offline'].includes(last.reason)?'wait':'bad');el('resultTitle').textContent=last.allowed?t.allowed:(t[last.reason]||t.invalid);el('resultCard').textContent=last.card&&last.reason!=='offline'?t.card+' '+last.card:'';
  el('resultDetail').textContent=(last.legs||[]).map(x=>(lang==='tr'?x.origin_tr:x.origin)+' → '+(lang==='tr'?x.destination_tr:x.destination)+' · '+x.date+' '+x.departure.slice(0,5)+'\n'+t.time+': '+formatWindow(x.window_start)+' – '+formatWindow(x.window_end)).join('\n\n');el('resultDetail').style.whiteSpace='pre-line';el('resultNote').textContent=last.allowed?t.check:last.pending&&last.reason!=='offline'?t.reconcileNote:'';
 }
 function clearResult(){if(resultTimer!==null){clearTimeout(resultTimer);resultTimer=null}last=null;render()}

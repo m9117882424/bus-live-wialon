@@ -4,6 +4,7 @@ Run: python tests/scanner_queue_browser.py (requires Playwright and Chromium).
 Set CHROMIUM_PATH to use an existing Chromium executable.
 """
 from io import BytesIO
+import json
 import os
 import socket
 import sqlite3
@@ -82,6 +83,16 @@ def awaited_rows(page, owner):
     return page.evaluate('id => readQueue(id)', owner)
 
 
+def wait_for_stored_state(page, predicate, arg):
+    # evaluate awaits the IndexedDB read. Playwright 1.62's wait_for_function
+    # treats the Promise itself as truthy, even when it resolves to False.
+    deadline = time.monotonic() + 15
+    while not page.evaluate(predicate, arg):
+        if time.monotonic() >= deadline:
+            raise AssertionError(f'Scanner state did not settle: {predicate}')
+        time.sleep(.05)
+
+
 def browse(playwright, profile, origin, database):
     driver_id, ticket, generic_qr, route_id, day = seed(origin)
     with sqlite3.connect(database) as conn:
@@ -119,8 +130,8 @@ def browse(playwright, profile, origin, database):
         passenger.close()
         log_in(page, OWNER)
         page.wait_for_function('() => Boolean(navigator.serviceWorker.controller)')
-        page.wait_for_function("""async ([owner, leg]) =>
-            (await readArchive(owner))?.items?.some(item => item.id === leg)""", arg=[driver_id, reverse_leg])
+        wait_for_stored_state(page, """async ([owner, leg]) =>
+            (await readArchive(owner))?.items?.some(item => item.id === leg)""", [driver_id, reverse_leg])
         # Issue two new bookings after the archive was stored. These are genuine
         # bookings, unknown on the device until its next successful refresh.
         page.route('**/api/scanner/archive', lambda route: route.abort('connectionreset'))
@@ -149,7 +160,7 @@ def browse(playwright, profile, origin, database):
         manual_scan(page, KNOWN_ACK)
         expect(page.locator('#result.good')).to_be_visible()
         manual_scan(page, UNCACHED_ACK)
-        expect(page.locator('#result')).to_have_text('Нет интернета')
+        expect(page.locator('#result.wait')).to_have_text('Нет интернета')
         assert set(submitted) == {KNOWN_ACK, UNCACHED_ACK}
         already_committed = [(card, OWNER, 'manual', 'forward') for card in (KNOWN_ACK, UNCACHED_ACK)]
         assert boardings() == already_committed
@@ -157,9 +168,9 @@ def browse(playwright, profile, origin, database):
         capture_start = page.evaluate('new Date().toISOString()')
         for unarchived_card in (MISSING, UNBOOKED):
             manual_scan(page, unarchived_card)
-            expect(page.locator('#result')).to_have_text('Нет интернета')
+            expect(page.locator('#result.wait')).to_have_text('Нет интернета')
         page.evaluate('qr => verifyCode(qr)', missing_qr)
-        expect(page.locator('#result')).to_have_text('Нет интернета')
+        expect(page.locator('#result.wait')).to_have_text('Нет интернета')
         assert len(awaited_rows(page, driver_id)) == 2
         writes_before = len(requests_after_close)
         page.evaluate('qr => verifyCode(qr)', generic_qr)
@@ -215,15 +226,20 @@ def browse(playwright, profile, origin, database):
         assert requests_after_close and all(body.get('card') == CONTROL for body in requests_after_close)
         requests_after_close.clear()
         log_in(page, OWNER)
-        drained = """async owner => !authPending && !syncInProgress
+        drained = """async owner => sessionVerified && currentDriver?.id === owner && !authPending && !syncInProgress
                      && (await readQueue(owner)).length === 0"""
-        page.wait_for_function(drained, arg=driver_id)
-        assert len(requests_after_close) == 4
+        wait_for_stored_state(page, drained, driver_id)
+        expected_ids = set(offline) | {body['event_id'] for body in submitted.values()}
+        assert len(expected_ids) == 4
+        replay_ids = [body['event_id'] for body in requests_after_close]
+        assert sorted(replay_ids) == sorted(expected_ids), (replay_ids, expected_ids)
         for body in requests_after_close:
             if body['event_id'] in offline:
                 saved = offline[body['event_id']]
-                for field in ('scanned_at', 'driver_id', 'source', 'offline_grant', 'booking_code', 'leg_id'):
-                    assert body[field] == saved[field]
+                expected_body = {'record': True, **{key: saved[key] for key in
+                    ('event_id', 'driver_id', 'scanned_at', 'source', 'token', 'card',
+                     'leg_id', 'booking_code', 'offline_grant') if key in saved}}
+                assert body == expected_body
             else:
                 original = submitted[body['card']]
                 expected = original if original.get('offline_grant') else {**original, 'reconcile_only': True}
@@ -231,10 +247,15 @@ def browse(playwright, profile, origin, database):
         expected = [(MANUAL, OWNER, 'manual', 'forward'), (ROUND_TRIP, OWNER, 'qr', 'reverse'),
                     (CONTROL, OTHER, 'manual', 'forward'), *already_committed]
         assert boardings() == expected  # neither missing scan produced a boarding
+        with sqlite3.connect(database) as conn:
+            receipts = {key: json.loads(result) for key, result in conn.execute(
+                'SELECT event_id,result FROM scanner_receipts WHERE driver_id=?', (driver_id,))}
+        assert set(receipts) == expected_ids
+        assert all(result['allowed'] and result['event_id'] == key for key, result in receipts.items())
         page.reload()
         expect(page.locator('#driverStatus')).to_contain_text(OWNER)
-        page.wait_for_function(drained, arg=driver_id)
-        assert len(requests_after_close) == 4
+        wait_for_stored_state(page, drained, driver_id)
+        assert [body['event_id'] for body in requests_after_close] == replay_ids
         page.evaluate('qr => verifyCode(qr)', generic_qr)
         assert page.evaluate('last.reason') == 'trip_qr_required'
         assert page.get_by_role('button', name='Подтвердить посадку', exact=False).count() == 0
