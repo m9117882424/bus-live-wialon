@@ -43,11 +43,14 @@ with tempfile.TemporaryDirectory(prefix='bus-duplicate-') as temp:
   code=items[0]['code'];page=requests.get(host+items[0]['url'],timeout=5);page.raise_for_status();assert token not in page.text and '123456' in page.text
   assert items[0]['url']+'/qr' in page.text and 'downloadCheck(' in page.text
   png=requests.get(host+items[0]['url']+'/qr',timeout=10);png.raise_for_status()
-  assert zxingcpp.read_barcode(Image.open(io.BytesIO(png.content))).text==host+items[0]['url']
+  leg_url=zxingcpp.read_barcode(Image.open(io.BytesIO(png.content))).text
+  with sqlite3.connect(dbpath) as db:
+   leg_id=db.execute('SELECT id FROM legs WHERE booking_id=(SELECT id FROM bookings WHERE code=?)',(code,)).fetchone()[0]
+  assert leg_url.startswith(f'{base}/check/{code}/{leg_id}/') and requests.get(leg_url,timeout=5).ok
   for fmt in ('pdf','jpg'):
    result=requests.get(host+items[0]['url']+'/download/'+fmt,params={'lang':'tr'},timeout=10);result.raise_for_status()
    image=Image.open(io.BytesIO(result.content)) if fmt=='jpg' else PdfReader(io.BytesIO(result.content)).pages[0].images[0].image
-   assert zxingcpp.read_barcode(image).text==host+items[0]['url']
+   assert zxingcpp.read_barcode(image).text==leg_url
   if node:=shutil.which('node'):
    sample=Path(temp)/'check.html';sample.write_text(page.text,encoding='utf-8');subprocess.run([node,str(ROOT/'tests/test_duplicate_ui.js'),str(sample)],check=True)
    home_sample=Path(temp)/'home.html';home_sample.write_text(home,encoding='utf-8');subprocess.run([node,str(ROOT/'tests/test_duplicate_home.js'),str(home_sample)],check=True)

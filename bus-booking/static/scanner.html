@@ -36,7 +36,12 @@
   <p id="sessionStatus" class="hint" role="status" aria-live="polite"></p>
   <div class="manual"><label for="manualInput" id="manualTitle"></label><div class="manual-row"><input type="text" id="manualInput" inputmode="numeric" pattern="[0-9]*" maxlength="12" autocomplete="off" placeholder="123456" aria-describedby="manualTitle"><button class="secondary" id="manualBtn"></button></div></div>
   <div class="camera" id="camera" hidden><video id="video" playsinline muted></video><div class="frame"></div></div>
-  <div class="result" id="result" role="status" aria-live="polite" hidden><h2 id="resultTitle"></h2><div class="cardno" id="resultCard"></div><div class="detail" id="resultDetail"></div><div id="tripChoices"></div><div class="note" id="resultNote"></div></div>
+  <div class="result" id="result" role="status" aria-live="polite" hidden><h2 id="resultTitle"></h2><div class="cardno" id="resultCard"></div><div class="detail" id="resultDetail"></div><div class="note" id="resultNote"></div></div>
+  <section id="queuePanel" class="manual" hidden>
+    <p id="queueStatus" role="status"></p>
+    <div id="queueItems"></div>
+    <button class="secondary" type="button" id="retryQueue"></button>
+  </section>
   <p class="hint" id="hint"></p>
   <button class="primary" id="scanBtn"></button>
 </main>
@@ -44,9 +49,37 @@
 <script src="/bus/scanner/jsQR.js"></script>
 <script>
 const texts={
- ru:{title:'Контроль посадки',start:'Включить камеру',stop:'Остановить камеру',next:'Сканировать следующий QR',hint:'Наведите камеру на QR-код подтверждения.',allowed:'✓ Посадка разрешена!',card:'Пропуск №',check:'Сверьте номер с пропуском пассажира.',invalid:'QR-код не подтверждён',cancelled:'Бронь отменена',expired:'Бронь не найдена или срок истёк',outside:'Посадка сейчас не разрешена',outside_window:'Посадка сейчас не разрешена',badCard:'Введите номер пропуска: от 4 до 12 цифр',time:'Время допуска',net:'Нет связи с сервером. Проверка невозможна.',camera:'Нет доступа к камере. Разрешите доступ в настройках телефона.',busy:'Проверяем…',expiredResult:'Проверка завершена. Проверьте следующего пассажира.',install:'Установить приложение Chrome',installTip:'Откройте меню Chrome и выберите «Установить приложение» или «Добавить на главный экран».',installTipAndroid:'В Chrome нажмите ⋮ → «Установить приложение». Значок TSM Посадка появится на экране телефона.',installTipDesktop:'В Chrome нажмите значок установки справа в адресной строке или откройте меню ⋮ и выберите установку приложения.',manual:'Номер пропуска',manualButton:'Проверить',loginTitle:'Логин водителя',passwordTitle:'Пароль',loginButton:'Войти',logoutButton:'Выйти',signedIn:'Водитель:',signedOut:'Войдите в аккаунт, созданный администратором.',changeDriver:'Для смены водителя войдите в другой аккаунт.',sessionExpired:'Сессия истекла или доступ отозван. Войдите снова.',sessionNet:'Нет связи. Не удалось проверить вход. Повторите вход.',logoutNet:'Не удалось завершить сессию на сервере. Проверьте связь и нажмите «Выйти» снова.',loginEmpty:'Введите логин и пароль.',loginInvalid:'Неверный логин или пароль.',loginThrottled:'Слишком много попыток. Повторите через минуту.',loginOpen:'Вход / смена водителя',already_boarded:'Посадка уже отмечена',choose_trip:'Выберите рейс для отметки посадки',chooseButton:'Подтвердить посадку'},
- tr:{title:'Biniş kontrolü',start:'Kamerayı aç',stop:'Kamerayı durdur',next:'Sonraki QR kodunu okut',hint:'Kamerayı onay belgesindeki QR koduna tutun.',allowed:'✓ Binişe izin verildi!',card:'Kart no:',check:'Numarayı yolcunun kartıyla karşılaştırın.',invalid:'QR kodu doğrulanamadı',cancelled:'Rezervasyon iptal edildi',expired:'Rezervasyon bulunamadı veya süresi doldu',outside:'Şu anda binişe izin verilmiyor',outside_window:'Şu anda binişe izin verilmiyor',badCard:'Kart numarası 4–12 rakam olmalı',time:'Biniş aralığı',net:'Sunucu bağlantısı yok. Doğrulama yapılamıyor.',camera:'Kameraya erişilemiyor. Telefon ayarlarından izin verin.',busy:'Kontrol ediliyor…',expiredResult:'Kontrol tamamlandı. Sonraki yolcuyu kontrol edin.',install:'Chrome uygulamasını yükle',installTip:'Chrome menüsünden “Uygulamayı yükle” veya “Ana ekrana ekle” seçeneğini seçin.',installTipAndroid:'Chrome’da ⋮ → “Uygulamayı yükle” seçin. TSM Posadka simgesi telefonun ana ekranına eklenecek.',installTipDesktop:'Chrome adres çubuğundaki yükleme simgesini veya ⋮ menüsündeki uygulama yükleme seçeneğini kullanın.',manual:'Kart numarası',manualButton:'Kontrol et',loginTitle:'Sürücü kullanıcı adı',passwordTitle:'Parola',loginButton:'Giriş yap',logoutButton:'Çıkış yap',signedIn:'Sürücü:',signedOut:'Yöneticinin oluşturduğu hesaba giriş yapın.',changeDriver:'Sürücüyü değiştirmek için diğer hesaba giriş yapın.',sessionExpired:'Oturum süresi doldu veya erişim kapatıldı. Tekrar giriş yapın.',sessionNet:'Bağlantı yok. Oturum kontrol edilemedi. Tekrar giriş yapın.',logoutNet:'Sunucudaki oturum kapatılamadı. Bağlantıyı kontrol edip tekrar çıkış yapın.',loginEmpty:'Kullanıcı adı ve parola girin.',loginInvalid:'Kullanıcı adı veya parola yanlış.',loginThrottled:'Çok fazla deneme. Bir dakika sonra tekrar deneyin.',loginOpen:'Sürücü girişi / değiştir',already_boarded:'Biniş zaten kaydedildi',choose_trip:'Binişi kaydetmek için seferi seçin',chooseButton:'Binişi onayla'}
+ ru:{title:'Контроль посадки',start:'Включить камеру',stop:'Остановить камеру',next:'Сканировать следующий QR',hint:'Наведите камеру на QR-код подтверждения.',allowed:'✓ Посадка разрешена!',card:'Пропуск №',check:'Сверьте номер с пропуском пассажира.',invalid:'QR-код не подтверждён',cancelled:'Бронь отменена',expired:'Бронь не найдена или срок истёк',outside:'Посадка сейчас не разрешена',outside_window:'Посадка сейчас не разрешена',badCard:'Введите номер пропуска: от 4 до 12 цифр',time:'Время допуска',net:'Нет связи с сервером. Проверка невозможна.',camera:'Нет доступа к камере. Разрешите доступ в настройках телефона.',busy:'Проверяем…',expiredResult:'Проверка завершена. Проверьте следующего пассажира.',install:'Установить приложение Chrome',installTip:'Откройте меню Chrome и выберите «Установить приложение» или «Добавить на главный экран».',installTipAndroid:'В Chrome нажмите ⋮ → «Установить приложение». Значок TSM Посадка появится на экране телефона.',installTipDesktop:'В Chrome нажмите значок установки справа в адресной строке или откройте меню ⋮ и выберите установку приложения.',manual:'Номер пропуска',manualButton:'Проверить',loginTitle:'Логин водителя',passwordTitle:'Пароль',loginButton:'Войти',logoutButton:'Выйти',signedIn:'Водитель:',signedOut:'Войдите в аккаунт, созданный администратором.',changeDriver:'Для смены водителя войдите в другой аккаунт.',sessionExpired:'Сессия истекла или доступ отозван. Войдите снова.',sessionNet:'Нет связи. Не удалось проверить вход. Повторите вход.',logoutNet:'Не удалось завершить сессию на сервере. Проверьте связь и нажмите «Выйти» снова.',loginEmpty:'Введите логин и пароль.',loginInvalid:'Неверный логин или пароль.',loginThrottled:'Слишком много попыток. Повторите через минуту.',loginOpen:'Вход / смена водителя',already_boarded:'Посадка уже отмечена'},
+ tr:{title:'Biniş kontrolü',start:'Kamerayı aç',stop:'Kamerayı durdur',next:'Sonraki QR kodunu okut',hint:'Kamerayı onay belgesindeki QR koduna tutun.',allowed:'✓ Binişe izin verildi!',card:'Kart no:',check:'Numarayı yolcunun kartıyla karşılaştırın.',invalid:'QR kodu doğrulanamadı',cancelled:'Rezervasyon iptal edildi',expired:'Rezervasyon bulunamadı veya süresi doldu',outside:'Şu anda binişe izin verilmiyor',outside_window:'Şu anda binişe izin verilmiyor',badCard:'Kart numarası 4–12 rakam olmalı',time:'Biniş aralığı',net:'Sunucu bağlantısı yok. Doğrulama yapılamıyor.',camera:'Kameraya erişilemiyor. Telefon ayarlarından izin verin.',busy:'Kontrol ediliyor…',expiredResult:'Kontrol tamamlandı. Sonraki yolcuyu kontrol edin.',install:'Chrome uygulamasını yükle',installTip:'Chrome menüsünden “Uygulamayı yükle” veya “Ana ekrana ekle” seçeneğini seçin.',installTipAndroid:'Chrome’da ⋮ → “Uygulamayı yükle” seçin. TSM Posadka simgesi telefonun ana ekranına eklenecek.',installTipDesktop:'Chrome adres çubuğundaki yükleme simgesini veya ⋮ menüsündeki uygulama yükleme seçeneğini kullanın.',manual:'Kart numarası',manualButton:'Kontrol et',loginTitle:'Sürücü kullanıcı adı',passwordTitle:'Parola',loginButton:'Giriş yap',logoutButton:'Çıkış yap',signedIn:'Sürücü:',signedOut:'Yöneticinin oluşturduğu hesaba giriş yapın.',changeDriver:'Sürücüyü değiştirmek için diğer hesaba giriş yapın.',sessionExpired:'Oturum süresi doldu veya erişim kapatıldı. Tekrar giriş yapın.',sessionNet:'Bağlantı yok. Oturum kontrol edilemedi. Tekrar giriş yapın.',logoutNet:'Sunucudaki oturum kapatılamadı. Bağlantıyı kontrol edip tekrar çıkış yapın.',loginEmpty:'Kullanıcı adı ve parola girin.',loginInvalid:'Kullanıcı adı veya parola yanlış.',loginThrottled:'Çok fazla deneme. Bir dakika sonra tekrar deneyin.',loginOpen:'Sürücü girişi / değiştir',already_boarded:'Biniş zaten kaydedildi'}
 };
+Object.assign(texts.ru,{
+ queued:'Сервер не подтвердил отметку',offline:'Нет интернета',
+ reconcileNote:'После восстановления связи проверим, успел ли сервер записать посадку.',
+ trip_qr_required:'Покажите QR-код забронированного рейса.',one_qr:'Покажите один QR своего рейса',
+ rescan_required:'Посадка не записана. Повторите сканирование при наличии связи.',
+ localDriver:'Проверка по сохранённому архиву водителя.',
+ storageError:'Не удалось сохранить отметку на устройстве. Повторите сканирование.',
+ driverMismatch:'Для отправки сохранённых отметок войдите под логином водителя, который их сканировал.',
+ storageReadError:'Не удалось открыть очередь на устройстве.',
+ pendingCount:'Ожидают проверки',reviewCount:'Требуют внимания',retry:'Проверить статус',
+ dismiss:'Закрыть',recorded:'Посадка записана',event_conflict:'Конфликт отметки. Проверьте запись в истории.',
+ invalid_event:'Сервер отклонил данные отметки.',invalid_offline_grant:'Сервер отклонил разрешение из архива.',
+ invalid_scan_time:'Время сканирования не принято. Проверьте часы телефона и отсканируйте снова.'
+});
+Object.assign(texts.tr,{
+ queued:'Sunucu kaydı onaylamadı',offline:'İnternet yok',
+ reconcileNote:'Bağlantı geldiğinde binişin kaydedilip kaydedilmediği kontrol edilecek.',
+ trip_qr_required:'Rezervasyon yaptığınız seferin QR kodunu gösterin.',one_qr:'Seferinize ait tek bir QR kodu gösterin',
+ rescan_required:'Biniş kaydedilmedi. İnternet bağlantısı varken tekrar okutun.',
+ localDriver:'Sürücünün kayıtlı arşivi kullanılıyor.',
+ storageError:'Kayıt cihaza kaydedilemedi. Tekrar okutun.',
+ driverMismatch:'Bekleyen kayıtları göndermek için taramayı yapan sürücünün hesabıyla giriş yapın.',
+ storageReadError:'Cihazdaki kayıt kuyruğu açılamadı.',
+ pendingCount:'Sonucu beklenen',reviewCount:'İncelenecek',retry:'Durumu kontrol et',
+ dismiss:'Kapat',recorded:'Biniş kaydedildi',event_conflict:'Kayıt çakışması. Geçmişi kontrol edin.',
+ invalid_event:'Sunucu kayıt bilgilerini reddetti.',invalid_offline_grant:'Sunucu arşivdeki biniş iznini reddetti.',
+ invalid_scan_time:'Tarama saati kabul edilmedi. Telefon saatini kontrol edip tekrar okutun.'
+});
 let lang='ru',stream=null,detector=null,scanning=false,scanTimer=null,resultTimer=null,installEvent=null,last=null,checkSerial=0;
 try{lang=localStorage.getItem('bus-scanner-lang')||'ru'}catch(e){}
 if(!texts[lang])lang='ru';
@@ -54,73 +87,517 @@ const el=id=>document.getElementById(id);
 const video=el('video'),canvas=el('canvas'),result=el('result'),scanBtn=el('scanBtn'),pinBtn=el('pinBtn');
 let currentDriver=null,authSerial=0,authQueue=Promise.resolve(),authPending=false,sessionMessage='',logoutNeeded=false;
 const activeRequests=new Set();
+const driverKey='bus-scanner-last-driver';
+let sessionVerified=false,queueRows=[],queueReadError=false,viewVersion=0;
+let retryTimer=null,retryDelay=2000,syncInProgress=false;
+function rememberDriver(driver){
+ try{localStorage.setItem(driverKey,JSON.stringify(driver?{id:driver.id,login:driver.login,display_name:driver.display_name}:null))}catch(e){}
+}
+function cachedDriver(){try{return JSON.parse(localStorage.getItem(driverKey))}catch(e){return null}}
+function explicitlySignedOut(){try{return localStorage.getItem(driverKey)==='null'}catch(e){return false}}
+function forgetDriver(){currentDriver=null;sessionVerified=false;rememberDriver(null);queueRows=[];queueReadError=false;viewVersion++}
+function useDriver(driver,verified){
+ if(!Number.isSafeInteger(driver?.id)||!driver.login)throw Error('driver');
+ if(currentDriver?.id!==driver.id){queueRows=[];queueReadError=false}
+ currentDriver=driver;sessionVerified=verified;
+ if(verified)rememberDriver(driver);
+ sessionMessage=verified?'':'localDriver';el('loginPanel').hidden=true;
+}
+function afterAuth(){authPending=false;render();if(currentDriver){syncQueue();refreshArchive()}}
+
 try{localStorage.removeItem('bus-scanner-code')}catch(e){}
 function invalidateChecks(){checkSerial++;for(const request of activeRequests)request.abort();activeRequests.clear();stopCamera();clearResult();scanBtn.disabled=false;el('manualBtn').disabled=false}
 function openLogin(message='signedOut'){invalidateChecks();sessionMessage=message;el('loginPanel').hidden=false;el('loginPassword').value='';render();el('loginInput').focus()}
-function expireSession(){authSerial++;currentDriver=null;authPending=false;openLogin('sessionExpired')}
+function expireSession(message){
+ const saved=cachedDriver();
+ if(saved&&saved.id!==currentDriver?.id){restoreSession();return}
+ authSerial++;forgetDriver();authPending=false;openLogin(message);
+}
 function driverReady(){if(currentDriver&&!authPending&&el('loginPanel').hidden)return true;el('loginPanel').hidden=false;el('loginInput').focus();return false}
 function authRequest(path,options={}){return fetch('/bus/api/scanner/'+path,{...options,credentials:'same-origin'})}
 function enqueueAuth(task){const queued=authQueue.then(task,task);authQueue=queued.catch(()=>{});return queued}
 async function restoreSession(){
  const serial=++authSerial;authPending=true;invalidateChecks();render();
- return enqueueAuth(async()=>{try{const r=await authRequest('session');if(serial!==authSerial)return;
-  if(r.status===401){currentDriver=null;openLogin('signedOut');return}if(!r.ok)throw Error('network');const data=await r.json();if(serial!==authSerial)return;
-  currentDriver=data;sessionMessage='';el('loginPanel').hidden=true;
- }catch(e){if(serial===authSerial){currentDriver=null;openLogin('sessionNet')}}finally{if(serial===authSerial){authPending=false;render()}}});
+ if(explicitlySignedOut()){currentDriver=null;authPending=false;openLogin('signedOut');return}
+ return enqueueAuth(async()=>{
+  const abort=new AbortController(),timeout=setTimeout(()=>abort.abort(),10000);
+  try{
+  if(navigator.onLine===false)throw Error('offline');
+  const r=await authRequest('session',{signal:abort.signal,cache:'no-store'});if(serial!==authSerial)return;
+  if(r.status===401){forgetDriver();openLogin('signedOut');return}if(!r.ok)throw Error('network');const data=await r.json();if(serial!==authSerial)return;
+  useDriver(data,true);
+ }catch(e){if(serial===authSerial){
+    const saved=cachedDriver();
+    if(saved?.id&&saved.login)useDriver(saved,false);
+    else{currentDriver=null;openLogin('sessionNet')}
+  }}finally{clearTimeout(timeout);if(serial===authSerial)afterAuth()}});
 }
 async function signIn(){
  const login=el('loginInput').value,password=el('loginPassword').value;
  if(!login.trim()||!password){sessionMessage='loginEmpty';render();return}
- const serial=++authSerial;currentDriver=null;authPending=true;invalidateChecks();sessionMessage='';el('loginPassword').value='';render();
+ const serial=++authSerial;forgetDriver();authPending=true;invalidateChecks();sessionMessage='';el('loginPassword').value='';render();
  // Serialize authentication responses so a late Set-Cookie cannot follow logout.
  return enqueueAuth(async()=>{if(serial!==authSerial)return;try{
   const r=await authRequest('login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({login,password})});
   if(serial!==authSerial)return;
   if(r.status===401||r.status===422||r.status===429){openLogin(r.status===429?'loginThrottled':'loginInvalid');return}
   if(!r.ok)throw Error('network');const data=await r.json();if(serial!==authSerial)return;
-  currentDriver=data;logoutNeeded=false;sessionMessage='';el('loginPanel').hidden=true;
- }catch(e){if(serial===authSerial)openLogin('sessionNet')}finally{if(serial===authSerial){authPending=false;render()}}});
+  useDriver(data,true);logoutNeeded=false;
+ }catch(e){if(serial===authSerial)openLogin('sessionNet')}finally{if(serial===authSerial)afterAuth()}});
 }
 async function signOut(){
- const serial=++authSerial;currentDriver=null;authPending=true;logoutNeeded=true;openLogin('signedOut');render();
+ const serial=++authSerial;forgetDriver();authPending=true;logoutNeeded=true;openLogin('signedOut');render();
  return enqueueAuth(async()=>{try{const r=await authRequest('logout',{method:'POST'});if(!r.ok)throw Error('network');if(serial===authSerial)logoutNeeded=false}
- catch(e){if(serial===authSerial)sessionMessage='logoutNet'}finally{if(serial===authSerial){authPending=false;render()}}});
+ catch(e){if(serial===authSerial)sessionMessage='logoutNet'}finally{if(serial===authSerial)afterAuth()}});
 }
 pinBtn.addEventListener('click',()=>openLogin(currentDriver?'changeDriver':'signedOut'));
 el('loginForm').addEventListener('submit',event=>{event.preventDefault();signIn()});
 el('logoutBtn').addEventListener('click',signOut);
-async function recordBoarding(token,legId,source,signal,serial){
- if(serial!==checkSerial||!driverReady())throw Error('stale');
- const r=await authRequest('verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token,record:true,leg_id:legId,source}),signal});
- if(serial!==checkSerial)throw Error('stale');
- if(r.status===401){expireSession();throw Error('session')}if(!r.ok)throw Error('network');return r.json();
+// IndexedDB serializes mutations across tabs. Resolve only after transaction commit.
+let queueDB;
+function openQueue(){
+ if(!queueDB)queueDB=new Promise((resolve,reject)=>{
+  const request=indexedDB.open('bus-scanner-boardings',2);
+  request.onupgradeneeded=e=>{
+   const db=request.result;
+   if(e.oldVersion<1)db.createObjectStore('events',{keyPath:'event_id'}).createIndex('driver','driver_id');
+   db.createObjectStore('archives',{keyPath:'driver_id'});
+   db.createObjectStore('used',{keyPath:['booking_code','leg_id']}).createIndex('until','until');
+  };
+  request.onerror=()=>reject(request.error);
+  request.onsuccess=()=>{
+   const db=request.result;
+   db.onversionchange=()=>{db.close();queueDB=null};
+   resolve(db);
+  };
+ }).catch(error=>{queueDB=null;throw error});
+ return queueDB;
+}
+// Other open scanner tabs see a committed change without sharing credentials.
+const queueChannel=typeof BroadcastChannel==='function'?new BroadcastChannel('bus-scanner-outbox'):null;
+if(queueChannel)queueChannel.onmessage=()=>{refreshQueue().catch(()=>{})};
+async function queueTransaction(mode,work,stores=['events']){
+ const db=await openQueue();
+ return new Promise((resolve,reject)=>{
+  const tx=db.transaction(stores,mode,{durability:'strict'});
+  let value;
+  tx.oncomplete=()=>{if(mode==='readwrite')queueChannel?.postMessage('changed');resolve(value)};
+  tx.onabort=()=>reject(tx.error||Error('storage'));
+  work(tx.objectStore(stores[0]),result=>{value=result},tx);
+ });
+}
+function readArchive(owner){
+ return queueTransaction('readonly',(store,finish)=>{
+  const req=store.get(owner);req.onsuccess=()=>finish(req.result);
+ },['archives']);
+}
+let archiveTimer=null;
+async function refreshArchive(){
+ const owner=currentDriver?.id,serial=authSerial;
+ if(!owner||!canDeliver(owner))return;
+ const abort=new AbortController(),timeout=setTimeout(()=>abort.abort(),10000);
+ try{
+  const r=await authRequest('archive',{signal:abort.signal,cache:'no-store'});
+  if(serial!==authSerial)return;
+  if(r.status===401){expireSession('sessionExpired');return}
+  if(!r.ok)return;
+  const data=await r.json();
+  if(serial!==authSerial||data.driver_id!==owner||!Array.isArray(data.items)||!Array.isArray(data.qr_origins)||
+     !(Date.parse(data.valid_until)>Date.parse(data.issued_at)))return;
+  await queueTransaction('readwrite',(archives,finish,tx)=>{
+   const get=archives.get(owner);
+   get.onsuccess=()=>{
+    if(serial===authSerial&&(!get.result||get.result.issued_at<=data.issued_at))archives.put(data);
+   };
+   const expired=tx.objectStore('used').index('until').openCursor(IDBKeyRange.upperBound(Date.now()-86400000));
+   expired.onsuccess=()=>{const cursor=expired.result;if(cursor){cursor.delete();cursor.continue()}};
+  },['archives','used']);
+ }catch(e){/* Keep the last complete archive until its signed validity ends. */}
+ finally{
+  clearTimeout(timeout);
+  if(serial===authSerial){clearTimeout(archiveTimer);archiveTimer=setTimeout(refreshArchive,60000)}
+ }
+}
+function validAt(start,end,time){return Date.parse(start)<=time&&time<=Date.parse(end)}
+function archiveValid(archive,at){
+ return Date.parse(archive.issued_at)-120000<=at&&at<=Date.parse(archive.valid_until);
+}
+async function archiveLookup(owner,input,scannedAt){
+ const archive=await readArchive(owner),at=Date.parse(scannedAt);
+ if(!archive||archive.driver_id!==owner||!archiveValid(archive,at))return {};
+ let candidates,hash;
+ if(input.source==='manual')candidates=archive.items.filter(leg=>leg.card===input.card);
+ else{
+  let url;try{url=new URL(input.token)}catch(e){return {}}
+  if(!['http:','https:'].includes(url.protocol)||!archive.qr_origins.includes(url.origin)||
+     input.token!==url.origin+url.pathname)return {};
+  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(url.pathname));
+  hash=Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');
+  candidates=archive.items.filter(leg=>leg.qr_hashes.includes(hash));
+  if(!candidates.length&&archive.items.some(leg=>leg.booking_qr_hash===hash))return {reason:'trip_qr_required'};
+ }
+ if(!candidates.length)return {};
+ candidates=candidates.filter(leg=>validAt(leg.window_start,leg.window_end,at));
+ if(!candidates.length)return {reason:'outside_window'};
+ if(candidates.length!==1||(input.source==='manual'&&candidates[0].manual_exclusions?.some(([start,end])=>validAt(start,end,at))))return {reason:'trip_qr_required'};
+ const leg=candidates[0];
+ if(leg.cancelled)return {reason:'cancelled'};
+ if(leg.boarded_at)return {reason:'already_boarded'};
+ if(!leg.offline_grant)return {};
+ return {leg,hash};
+}
+function localPermission(entry,leg){
+ return {allowed:true,event_id:entry.event_id,card:leg.card,legs:[leg],
+  remaining_ms:Math.max(0,Date.parse(leg.window_end)-Date.parse(entry.scanned_at))};
+}
+// Reserve/consume one leg across the entire device. The outbox, used marker
+// and snapshot check share one transaction, including promotion after lost ACK.
+function storeArchived(entry,match,grant,serial,promote=false){
+ return queueTransaction('readwrite',(events,finish,tx)=>{
+  const archives=tx.objectStore('archives'),used=tx.objectStore('used'),leg=match.leg;
+  const key=[leg.booking_code,leg.id],snapshot=archives.get(entry.driver_id);
+  snapshot.onsuccess=()=>{
+   const a=snapshot.result,now=Date.now();
+   if(serial!==checkSerial||currentDriver?.id!==entry.driver_id||!el('loginPanel').hidden){
+    finish({allowed:false,reason:'offline'});return;
+   }
+   if(!a||!archiveValid(a,now)||!validAt(leg.window_start,leg.window_end,now)){
+    finish({allowed:false,reason:'offline',archiveChanged:true});return;
+   }
+   // A refresh can land while the live POST is timing out. Apply the newer
+   // cancellations, boarded state and conflicts while keeping the original proof.
+   const latest=a.items.find(x=>x.id===leg.id&&x.booking_code===leg.booking_code);
+   if(!latest||latest.cancelled){finish({allowed:false,reason:'offline',archiveChanged:true});return}
+   if(latest.boarded_at){finish({allowed:false,reason:'already_boarded',card:latest.card});return}
+   if(!validAt(latest.window_start,latest.window_end,now)){finish({allowed:false,reason:'outside_window',archiveChanged:true});return}
+   if(entry.source==='manual'?(entry.card!==latest.card||
+     latest.manual_exclusions?.some(([start,end])=>validAt(start,end,Date.parse(entry.scanned_at)))):!latest.qr_hashes.includes(match.hash)){
+    finish({allowed:false,reason:'trip_qr_required',archiveChanged:true});return;
+   }
+   const lookup=used.get(key);
+   lookup.onsuccess=()=>{
+    const mark=lookup.result;
+    if(serial!==checkSerial||currentDriver?.id!==entry.driver_id){finish({allowed:false,reason:'offline'});return}
+    if(mark&&mark.event_id!==entry.event_id){
+     finish({allowed:false,reason:mark.state==='reserved'?'queued':'already_boarded',card:leg.card});return;
+    }
+    if(promote&&(!mark||mark.state!=='reserved')){finish(pendingResult(entry));return}
+    const next={...entry,state:grant?'granted':'pending'};
+    if(promote)events.put(next);else events.add(next);
+    used.put({booking_code:leg.booking_code,leg_id:leg.id,event_id:entry.event_id,
+     state:grant?'used':'reserved',until:Date.parse(leg.window_end)});
+    finish(grant?localPermission(next,leg):null);
+   };
+  };
+ },['events','archives','used']);
+}
+function settleEvent(entry,x){
+ return queueTransaction('readwrite',(events,finish,tx)=>{
+  const read=events.get(entry.event_id),used=tx.objectStore('used');
+  read.onsuccess=()=>{
+   const saved=read.result;
+   if(!saved||saved.state!==entry.state)return;
+   const leg=x.legs?.[0],code=entry.booking_code||leg?.booking_code,id=entry.leg_id||leg?.id;
+   if(code&&id){
+    const key=[code,id],old=used.get(key);
+    old.onsuccess=()=>{
+     if(x.allowed||x.reason==='already_boarded'){
+      used.put({booking_code:code,leg_id:id,event_id:entry.event_id,state:'used',
+       until:Date.parse(leg?.window_end||entry.window_end)});
+     }else if(old.result?.event_id===entry.event_id&&old.result.state==='reserved')used.delete(key);
+    };
+   }
+   if(x.allowed)events.delete(entry.event_id);
+   else events.put({event_id:entry.event_id,driver_id:entry.driver_id,scanned_at:entry.scanned_at,
+    state:'rejected',reason:x.reason,card:x.card||entry.card||entry.displayCard});
+  };
+ },['events','used']);
+}
+function readQueue(owner){
+ return queueTransaction('readonly',(store,finish)=>{
+  const req=store.index('driver').getAll(owner);
+  req.onsuccess=()=>finish(req.result.sort((a,b)=>a.scanned_at.localeCompare(b.scanned_at)));
+ });
+}
+async function refreshQueue(){
+ const owner=currentDriver?.id,version=++viewVersion;
+ if(!owner)return [];
+ try{
+  const rows=await readQueue(owner);
+  if(owner===currentDriver?.id&&version===viewVersion){queueRows=rows;queueReadError=false;renderQueue()}
+  return rows;
+ }catch(e){
+  if(owner===currentDriver?.id&&version===viewVersion){queueReadError=true;renderQueue()}
+  throw e;
+ }
+}
+// A late response from a second tab must never resurrect a completed event.
+function changeEntry(eventId,owner,state,transform){
+ return queueTransaction('readwrite',(store,finish)=>{
+  const req=store.get(eventId);
+  req.onsuccess=()=>{
+   const entry=req.result;
+   if(!entry||entry.driver_id!==owner||entry.state!==state)return;
+   const next=transform(entry);
+   if(next===undefined)return;
+   if(next===null)store.delete(eventId);else store.put(next);
+   finish(next);
+  };
+ });
+}
+function renderQueue(){
+ const panel=el('queuePanel'),items=el('queueItems'),t=texts[lang];
+ panel.hidden=!currentDriver||!el('loginPanel').hidden||(!queueRows.length&&!queueReadError);
+ items.replaceChildren();
+ if(panel.hidden)return;
+ const pending=queueRows.filter(entry=>entry.state!=='rejected').length;
+ el('queueStatus').textContent=queueReadError?t.storageReadError:
+  t.pendingCount+' · '+pending+' / '+t.reviewCount+' · '+(queueRows.length-pending);
+ el('retryQueue').textContent=t.retry;el('retryQueue').hidden=!pending&&!queueReadError;
+ for(const entry of queueRows){
+  if(entry.state!=='rejected')continue;
+  const row=document.createElement('div'),info=document.createElement('p');
+  info.textContent=[formatWindow(entry.scanned_at),(entry.card)?t.card+' '+(entry.card):'',t[entry.reason]||t.invalid].filter(Boolean).join(' · ');
+  row.appendChild(info);
+  const close=document.createElement('button');
+   close.type='button';close.className='secondary';close.textContent=t.dismiss;
+   close.addEventListener('click',async()=>{
+    try{await changeEntry(entry.event_id,currentDriver?.id,'rejected',()=>null);await refreshQueue()}
+    catch(e){queueReadError=true;renderQueue()}
+   });
+  row.appendChild(close);
+  items.appendChild(row);
+ }
+}
+function pendingResult(entry,reason='queued'){return {allowed:false,pending:true,reason,event_id:entry.event_id,card:entry.card}}
+function canDeliver(owner){return currentDriver?.id===owner&&sessionVerified&&!authPending&&el('loginPanel').hidden&&!document.hidden&&navigator.onLine!==false}
+async function transmit(entry,reconcileOnly){
+ if(!canDeliver(entry.driver_id))return pendingResult(entry);
+ const serial=authSerial,abort=new AbortController(),timer=setTimeout(()=>abort.abort(),10000);
+ activeRequests.add(abort);
+ const {event_id,driver_id,scanned_at,source,token,card,leg_id,booking_code,offline_grant}=entry;
+ let x;
+ try{
+  const r=await authRequest('boardings',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({record:true,event_id,driver_id,scanned_at,source,token,card,leg_id,booking_code,offline_grant,...(reconcileOnly?{reconcile_only:true}:{})}),signal:abort.signal});
+  if(r.status===401||r.status===403){
+   if(serial===authSerial&&entry.driver_id===currentDriver?.id)expireSession(r.status===403?'driverMismatch':'sessionExpired');
+   return pendingResult(entry);
+  }
+  if(r.status===409&&(await r.json()).detail?.code==='EVENT_CONFLICT'){
+   x={allowed:false,reason:'event_conflict',event_id};
+  }else if(r.status===422){
+   x={allowed:false,reason:'invalid_event',event_id};
+  }else{
+   if(!r.ok)return pendingResult(entry);
+   x=await r.json();
+   if(x.event_id!==event_id||typeof x.allowed!=='boolean'||(!x.allowed&&!x.reason))return pendingResult(entry);
+  }
+ }catch(e){return pendingResult(entry,'offline')}
+ finally{clearTimeout(timer);activeRequests.delete(abort)}
+ await settleEvent(entry,x);
+ await refreshQueue();
+ return x;
+}
+function eventLock(id){return 'bus-boarding-'+id}
+function readEntry(id){
+ return queueTransaction('readonly',(events,finish)=>{
+  const request=events.get(id);request.onsuccess=()=>finish(request.result);
+ });
+}
+function reconcile(entry){
+ const send=async()=>{
+  // Read again after acquiring the lock: another tab may have promoted an
+  // uncertain attempt to a durable offline grant since the queue was listed.
+  const fresh=await readEntry(entry.event_id);
+  if(!fresh||fresh.state==='rejected')return {};
+  if(!navigator.locks&&fresh.firstAttemptUntil>Date.now())return pendingResult(fresh);
+  return transmit(fresh,fresh.state!=='granted');
+ };
+ if(navigator.locks)return navigator.locks.request(eventLock(entry.event_id),{ifAvailable:true},
+  lock=>lock?send():pendingResult(entry));
+ return send();
+}
+function scheduleRetry(){
+ if(retryTimer!==null||!currentDriver||document.hidden||navigator.onLine===false)return;
+ retryTimer=setTimeout(()=>{
+  retryTimer=null;
+  if(!sessionVerified&&!authPending&&el('loginPanel').hidden)restoreSession();else syncQueue();
+ },retryDelay);
+ retryDelay=Math.min(retryDelay*2,60000);
+}
+async function syncQueue(){
+ if(syncInProgress||!currentDriver||!el('loginPanel').hidden)return;
+ const owner=currentDriver.id;syncInProgress=true;
+ try{
+  const rows=await refreshQueue();
+  for(const entry of rows){
+   if(entry.state==='rejected')continue;
+   if(!canDeliver(owner)){scheduleRetry();break}
+   const x=await reconcile(entry);
+   if(x.pending){scheduleRetry();break}
+   retryDelay=2000;
+   if(currentDriver?.id===owner&&last?.event_id===entry.event_id&&last.pending){
+    if(x.event_id){last=x.allowed?{...x,allowed:false,reason:'recorded'}:x;render()}
+   }
+  }
+ }catch(e){scheduleRetry()}
+ finally{syncInProgress=false;if(currentDriver&&currentDriver.id!==owner)syncQueue()}
 }
 function formatWindow(value){try{return new Intl.DateTimeFormat(lang==='tr'?'tr-TR':'ru-RU',{timeZone:'Europe/Istanbul',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date(value))}catch(e){return value}}
 function render(){let t=texts[lang];document.documentElement.lang=lang;pinBtn.textContent=currentDriver?'🔓':'🔐';pinBtn.classList.toggle('ready',!!currentDriver);pinBtn.title=t.loginOpen;pinBtn.setAttribute('aria-label',t.loginOpen);el('loginTitle').textContent=t.loginTitle;el('passwordTitle').textContent=t.passwordTitle;el('loginBtn').textContent=t.loginButton;el('loginBtn').disabled=authPending;el('logoutBtn').textContent=t.logoutButton;el('logoutBtn').hidden=!currentDriver&&!logoutNeeded;el('logoutBtn').disabled=authPending;el('driverStatus').textContent=currentDriver?t.signedIn+' '+currentDriver.display_name+' ('+currentDriver.login+')':t.signedOut;el('sessionStatus').textContent=t[sessionMessage]||'';el('title').textContent=t.title;el('hint').textContent=t.hint;scanBtn.textContent=scanning?t.stop:last?t.next:t.start;el('installBtn').title=t.install;el('installBtn').setAttribute('aria-label',t.install);el('manualTitle').textContent=t.manual;el('manualBtn').textContent=t.manualButton;if(!el('installHint').hidden)el('installHint').textContent=installHelpText();
- if(!last){result.hidden=true;return}result.hidden=false;result.className='result '+(last.allowed?'good':['already_boarded','choose_trip'].includes(last.reason)?'wait':'bad');el('resultTitle').textContent=last.allowed?t.allowed:(t[last.reason]||t.invalid);el('resultCard').textContent=last.card?t.card+' '+last.card:'';
- el('resultDetail').textContent=(last.legs||[]).map(x=>(lang==='tr'?x.origin_tr:x.origin)+' → '+(lang==='tr'?x.destination_tr:x.destination)+' · '+x.date+' '+x.departure.slice(0,5)+'\n'+t.time+': '+formatWindow(x.window_start)+' – '+formatWindow(x.window_end)).join('\n\n');el('resultDetail').style.whiteSpace='pre-line';el('resultNote').textContent=last.allowed?t.check:'';let choices=el('tripChoices');choices.replaceChildren();if(last.reason==='choose_trip'){for(let leg of last.choices||[]){let btn=document.createElement('button');btn.className='secondary';btn.style.margin='5px';btn.textContent=t.chooseButton+' · '+(lang==='tr'?leg.origin_tr:leg.origin)+' → '+(lang==='tr'?leg.destination_tr:leg.destination)+' '+leg.departure.slice(0,5);btn.addEventListener('click',()=>verifyCode(last._token,leg.id,last._source||'qr'));choices.appendChild(btn)}}}
+ renderQueue();
+ if(!last){result.hidden=true;return}result.hidden=false;result.className='result '+(last.allowed?'good':['already_boarded','queued','recorded'].includes(last.reason)?'wait':'bad');el('resultTitle').textContent=last.allowed?t.allowed:(t[last.reason]||t.invalid);el('resultCard').textContent=last.card&&last.reason!=='offline'?t.card+' '+last.card:'';
+ el('resultDetail').textContent=(last.legs||[]).map(x=>(lang==='tr'?x.origin_tr:x.origin)+' → '+(lang==='tr'?x.destination_tr:x.destination)+' · '+x.date+' '+x.departure.slice(0,5)+'\n'+t.time+': '+formatWindow(x.window_start)+' – '+formatWindow(x.window_end)).join('\n\n');el('resultDetail').style.whiteSpace='pre-line';el('resultNote').textContent=last.allowed?t.check:last.pending&&last.reason!=='offline'?t.reconcileNote:'';
+}
 function clearResult(){if(resultTimer!==null){clearTimeout(resultTimer);resultTimer=null}last=null;render()}
-function showVerification(x,started){last=x;render();result.scrollIntoView?.({block:'nearest',behavior:'smooth'});if(x.allowed){let left=Math.max(0,Math.min(15000,Number(x.remaining_ms)||0)-(performance.now()-started));resultTimer=setTimeout(()=>{if(last&&last.allowed){last={allowed:false,reason:'expiredResult'};render()}},left)}}
-async function verifyCode(value,legId=null,source='qr'){
- if(!driverReady())return;scanning=false;clearTimeout(scanTimer);clearResult();
- const serial=++checkSerial,started=performance.now(),abort=new AbortController(),timeout=setTimeout(()=>abort.abort(),10000);activeRequests.add(abort);el('hint').textContent=texts[lang].busy;scanBtn.disabled=true;
- try{const x=await recordBoarding(value,legId,source,abort.signal,serial);if(serial!==checkSerial)return;if(x.reason==='choose_trip'){x._token=value;x._source=source}showVerification(x,started)}
- catch(e){if(serial===checkSerial){last={allowed:false,reason:'net'};render()}}
- finally{clearTimeout(timeout);activeRequests.delete(abort);if(serial===checkSerial){scanBtn.disabled=false;el('hint').textContent=texts[lang].hint}}
+function showVerification(x,started){
+ // A replay may return a receipt originally issued while the door was open.
+ // Keep the recorded outcome, but never display expired boarding permission.
+ let left=0;
+ if(x.allowed){
+  const remaining=Number(x.remaining_ms)||0;
+  const deadline=Date.parse(x.legs?.[0]?.window_end);
+  left=Math.min(15000,remaining-(performance.now()-started),deadline-Date.now());
+  if(!(left>0))x={...x,allowed:false,reason:'recorded'};
+ }
+ last=x;render();result.scrollIntoView?.({block:'nearest',behavior:'smooth'});
+ if(x.allowed)resultTimer=setTimeout(()=>{if(last===x){last={allowed:false,reason:'expiredResult'};render()}},left);
 }
-async function verifyCard(){
- if(!driverReady())return;const card=el('manualInput').value.trim();if(!/^[0-9]{4,12}$/.test(card)){clearResult();last={allowed:false,reason:'badCard'};render();return}
- el('manualInput').blur?.();stopCamera();clearResult();const serial=++checkSerial,started=performance.now(),abort=new AbortController(),timeout=setTimeout(()=>abort.abort(),10000);activeRequests.add(abort);el('manualBtn').disabled=true;scanBtn.disabled=true;el('hint').textContent=texts[lang].busy;
- try{const r=await fetch('/bus/api/find-booking',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({card}),signal:abort.signal});if(!r.ok)throw Error('network');const matches=(await r.json()).items;if(!Array.isArray(matches))throw Error('network');const checks=[];
- for(const item of matches.slice(0,12)){if(serial!==checkSerial)return;let link;try{link=new URL(item.url,location.origin);if(link.origin!==location.origin||!/^\/bus\/check\/BUS-[0-9A-F]{10}\/[A-Za-z0-9_-]{22}$/.test(link.pathname)||link.search||link.hash)continue}catch(e){continue}
- const checked=await authRequest('verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:link.href,record:false}),signal:abort.signal});if(!checked.ok)throw Error('network');const x=await checked.json();x._token=link.href;x._source='manual';checks.push(x);if(x.allowed||x.reason==='choose_trip')break}
- if(serial!==checkSerial)return;let selected=checks.find(x=>x.allowed||x.reason==='choose_trip')||checks.find(x=>x.reason==='outside_window')||checks[0]||{allowed:false,reason:'expired'};
- if(selected.allowed)selected=await recordBoarding(selected._token,selected.legs[0].id,'manual',abort.signal,serial);
- if(serial!==checkSerial)return;if(!selected.card)selected.card=card;showVerification(selected,started);
- }catch(e){if(serial===checkSerial){last={allowed:false,reason:'net'};render()}}
- finally{clearTimeout(timeout);activeRequests.delete(abort);if(serial===checkSerial){el('manualBtn').disabled=false;scanBtn.disabled=false;el('hint').textContent=texts[lang].hint}}
+async function capture(input){
+ const started=performance.now();
+ scanning=false;clearTimeout(scanTimer);clearResult();
+
+ if(!driverReady())return;
+ const serial=++checkSerial,driver_id=currentDriver.id,scanned_at=new Date().toISOString();
+ el('manualBtn').disabled=true;scanBtn.disabled=true;el('hint').textContent=texts[lang].busy;
+ let persisted=false;
+ try{
+  const match=await archiveLookup(driver_id,input,scanned_at);
+  const leg=match.leg;
+  const entry={event_id:crypto.randomUUID(),driver_id,scanned_at,state:'pending',...input};
+  if(leg)Object.assign(entry,{leg_id:leg.id,booking_code:leg.booking_code,offline_grant:leg.offline_grant,
+   window_end:leg.window_end,displayCard:leg.card});
+  async function sendFirst(){
+   if(serial!==checkSerial)return {allowed:false,reason:'offline'};
+   const online=canDeliver(driver_id);
+   if(!online&&!leg)return {allowed:false,reason:match.reason||'offline'};
+   if(online&&!navigator.locks)entry.firstAttemptUntil=Date.now()+15000;
+   if(leg){
+    const result=await storeArchived(entry,match,!online,serial);
+    if(result){
+     if(result.archiveChanged&&canDeliver(driver_id)){
+      // The new snapshot withdrew this local proof before the first POST.
+      // The unchanged event ID and scan still qualify for ordinary live verification.
+      delete entry.offline_grant;delete entry.booking_code;delete entry.leg_id;
+      await queueTransaction('readwrite',store=>store.add(entry));
+     }else{if(result.allowed){await refreshQueue();scheduleRetry()}return result}
+    }
+   }else await queueTransaction('readwrite',store=>store.add(entry));
+   persisted=true;
+   if(serial!==checkSerial||entry.firstAttemptUntil<=Date.now())return pendingResult(entry);
+   const x=await transmit(entry,false);
+   if(x.pending&&x.reason==='offline'&&entry.offline_grant&&serial===checkSerial){
+    const result=await storeArchived(entry,match,true,serial,true);
+    await refreshQueue();scheduleRetry();
+    return result;
+   }
+   return x;
+  }
+  // A recovery in another tab must not seal the event before this first attempt.
+  const x=navigator.locks?await navigator.locks.request(eventLock(entry.event_id),sendFirst):await sendFirst();
+  if(serial===checkSerial)showVerification(x,started);
+  if(x.pending){await refreshQueue();scheduleRetry()}
+ }catch(e){
+  if(serial===checkSerial)showVerification({allowed:false,reason:persisted?'storageReadError':'storageError'},started);
+ }finally{
+  if(serial===checkSerial){el('manualBtn').disabled=false;scanBtn.disabled=false;el('hint').textContent=texts[lang].hint}
+ }
 }
-async function readFrame(){const serial=checkSerial;if(!scanning||!stream)return;try{if(video.readyState>=2){let value='';if(detector){try{let codes=await detector.detect(video);value=codes[0]?.rawValue||''}catch(e){detector=null}}if(serial!==checkSerial||!scanning||!stream)return;if(!value&&typeof jsQR==='function'){let scale=Math.min(1,720/video.videoWidth),width=Math.max(1,Math.round(video.videoWidth*scale)),height=Math.max(1,Math.round(video.videoHeight*scale));canvas.width=width;canvas.height=height;let ctx=canvas.getContext('2d',{willReadFrequently:true});ctx.drawImage(video,0,0,width,height);let pixels=ctx.getImageData(0,0,width,height),found=jsQR(pixels.data,width,height,{inversionAttempts:'attemptBoth'});value=found?.data||''}if(value){await verifyCode(value);return}}}catch(e){}if(scanning)scanTimer=setTimeout(readFrame,250)}
+function verifyCode(value){return capture({token:value,source:'qr'})}
+function verifyCard(){
+ if(!driverReady())return;
+ const card=el('manualInput').value.trim();
+ if(!/^[0-9]{4,12}$/.test(card)){clearResult();last={allowed:false,reason:'badCard'};render();return}
+ el('manualInput').blur?.();stopCamera();
+ return capture({token:'',source:'manual',card});
+}
+function readLocalCodes(pixels,width,height){
+ const options={inversionAttempts:'attemptBoth'};
+ const first=jsQR(pixels,width,height,options);
+ if(!first){
+  // Adjacent finder patterns can confuse jsQR before it finds either symbol.
+  // Only use these cropped reads to warn; a partial frame cannot grant boarding.
+  for(const splitWidth of [width>=height,width<height]){
+   const w=splitWidth?Math.floor(width/2):width,h=splitWidth?height:Math.floor(height/2);
+   if(w<21||h<21)continue;
+   const values=[];
+   for(let half=0;half<2;half++){
+    const crop=new Uint8ClampedArray(w*h*4);
+    const x=splitWidth?half*(width-w):0,y=splitWidth?0:half*(height-h);
+    for(let row=0;row<h;row++){
+     const start=4*((row+y)*width+x);
+     crop.set(pixels.subarray(start,start+w*4),row*w*4);
+    }
+    const code=jsQR(crop,w,h,options);
+    if(!code)break;
+    values.push(code.data);
+   }
+   if(new Set(values).size>1)return values;
+  }
+  return [];
+ }
+ // jsQR returns one symbol per call. Mask its quadrilateral and check for
+ // another ticket before acting on a camera frame that shows a return booking.
+ const loc=first.location,points=[loc.topLeftCorner,loc.topRightCorner,loc.bottomRightCorner,loc.bottomLeftCorner];
+ const top=Math.max(0,Math.floor(Math.min(...points.map(p=>p.y))));
+ const bottom=Math.min(height,Math.ceil(Math.max(...points.map(p=>p.y))));
+ for(let row=top;row<bottom;row++){
+  const y=row+0.5,crossings=[];
+  for(let i=0;i<points.length;i++){
+   const a=points[i],b=points[(i+1)%points.length];
+   if((a.y>y)!==(b.y>y))crossings.push(a.x+(y-a.y)*(b.x-a.x)/(b.y-a.y));
+  }
+  if(crossings.length===2){
+   const left=Math.max(0,Math.floor(Math.min(...crossings)));
+   const right=Math.min(width,Math.ceil(Math.max(...crossings)));
+   pixels.fill(255,4*(row*width+left),4*(row*width+right));
+  }
+ }
+ const second=jsQR(pixels,width,height,options);
+ return second?[first.data,second.data]:[first.data];
+}
+function singleFrameResult(values){
+ const codes=[...new Set(values.filter(Boolean))];
+ return {value:codes.length===1?codes[0]:null,multiple:codes.length>1};
+}
+async function readFrame(){
+ const serial=checkSerial;
+ if(!scanning||!stream)return;
+ try{
+  if(video.readyState>=2){
+   let values=[];
+   if(detector){
+    try{values=(await detector.detect(video)).map(code=>code.rawValue)}catch(e){detector=null}
+   }
+   if(serial!==checkSerial||!scanning||!stream)return;
+   if(!values.length&&typeof jsQR==='function'){
+    const scale=Math.min(1,720/video.videoWidth);
+    const width=Math.max(1,Math.round(video.videoWidth*scale)),height=Math.max(1,Math.round(video.videoHeight*scale));
+    canvas.width=width;canvas.height=height;
+    const ctx=canvas.getContext('2d',{willReadFrequently:true});ctx.drawImage(video,0,0,width,height);
+    values=readLocalCodes(ctx.getImageData(0,0,width,height).data,width,height);
+   }
+   const frame=singleFrameResult(values);
+   if(frame.multiple){
+    scanning=false;clearResult();
+    showVerification({allowed:false,reason:'one_qr'},performance.now());return;
+   }
+   if(frame.value){await verifyCode(frame.value);return}
+  }
+ }catch(e){}
+ if(scanning)scanTimer=setTimeout(readFrame,250);
+}
 async function startCamera(){
  if(!driverReady())return;const serial=++checkSerial;scanBtn.disabled=true;clearResult();
  try{if(!stream){const opened=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'}}});if(serial!==checkSerial||document.hidden){opened.getTracks().forEach(track=>track.stop());return}stream=opened;video.srcObject=stream;el('camera').hidden=false;await video.play();if(serial!==checkSerial)return;if(document.hidden||!stream){stopCamera();return}try{detector='BarcodeDetector'in window?new BarcodeDetector({formats:['qr_code']}):null}catch(e){detector=null}}
@@ -140,7 +617,20 @@ window.addEventListener('appinstalled',()=>{installEvent=null;el('installPanel')
 el('installBtn').addEventListener('click',async()=>{if(installedAsApp()){updateInstallUI();return}if(installEvent){let event=installEvent;installEvent=null;try{await event.prompt()}catch(e){showInstallHelp()}return}showInstallHelp()});
 const displayMode=matchMedia('(display-mode: standalone)');displayMode.addEventListener?.('change',updateInstallUI);
 updateInstallUI();
-document.addEventListener('visibilitychange',()=>{if(document.hidden)invalidateChecks()});
+function resumeQueue(){
+ clearTimeout(retryTimer);retryTimer=null;retryDelay=2000;
+ if(authPending||!el('loginPanel').hidden)return;
+ if(currentDriver&&!sessionVerified&&navigator.onLine!==false)restoreSession();else{syncQueue();refreshArchive()}
+}
+window.addEventListener('online',resumeQueue);
+window.addEventListener('offline',()=>{if(currentDriver){sessionVerified=false;sessionMessage='localDriver';render()}});
+window.addEventListener('storage',event=>{
+ if(event.key!==driverKey)return;
+ if(!event.newValue||event.newValue==='null'){authSerial++;currentDriver=null;sessionVerified=false;queueRows=[];authPending=false;openLogin('signedOut')}
+ else restoreSession();
+});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)invalidateChecks();else resumeQueue()});
+el('retryQueue').addEventListener('click',resumeQueue);
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/bus/scanner/sw.js',{scope:'/bus/scanner/'}).catch(()=>{});
 render();restoreSession();
 </script>

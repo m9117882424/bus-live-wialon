@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory(prefix="bus-chrome-pwa-") as temporary:
         assert "text/javascript" in worker.headers["content-type"]
         assert "addEventListener('fetch'" in worker.text
         assert "fetch(e.request)" in worker.text
-        assert "caches.open" not in worker.text, "Boarding results must never be cached"
+        subprocess.run(["node", str(ROOT / "tests" / "test_scanner_worker.js")], check=True)
         assert requests.get(origin + "/bus/api/admin/settings", timeout=5).status_code == 401
         print("PASS: Chrome manifest, persistent ID/scope/standalone, icons 192/512, service worker, live scanner UI and admin auth")
     finally:

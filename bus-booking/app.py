@@ -3,6 +3,7 @@ import time as clock
 from collections import OrderedDict
 from datetime import datetime, date, timedelta, time
 from pathlib import Path
+from uuid import UUID
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 from contextlib import contextmanager
@@ -53,13 +54,24 @@ def init():
   c.execute('CREATE INDEX IF NOT EXISTS bookings_active_card ON bookings(card,cancelled_at,expires)')
   c.execute('''CREATE TABLE IF NOT EXISTS cancelled_legs(archive_id INTEGER PRIMARY KEY, original_leg_id INTEGER NOT NULL, booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE, route_id INTEGER NOT NULL, direction TEXT NOT NULL, date TEXT NOT NULL, departure TEXT NOT NULL, origin TEXT NOT NULL, destination TEXT NOT NULL, sequence INTEGER NOT NULL, capacity INTEGER NOT NULL, route_name TEXT NOT NULL, card TEXT NOT NULL, comment TEXT NOT NULL DEFAULT '')''')
   c.execute('CREATE INDEX IF NOT EXISTS cancelled_legs_booking ON cancelled_legs(booking_id)')
+  c.execute('CREATE INDEX IF NOT EXISTS legs_booking ON legs(booking_id)')
+  c.execute('CREATE INDEX IF NOT EXISTS legs_date ON legs(date)')
+  c.execute('CREATE INDEX IF NOT EXISTS cancelled_legs_date ON cancelled_legs(date)')
   c.execute('''CREATE TABLE IF NOT EXISTS boardings(leg_id INTEGER PRIMARY KEY REFERENCES legs(id) ON DELETE CASCADE,booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,card TEXT NOT NULL,boarded_at TEXT NOT NULL,source TEXT NOT NULL)''')
   c.execute('CREATE INDEX IF NOT EXISTS boardings_booking ON boardings(booking_id)')
+  c.execute('''CREATE TABLE IF NOT EXISTS scanner_receipts(
+   event_id TEXT PRIMARY KEY, driver_id INTEGER NOT NULL, request_hash TEXT NOT NULL,
+   result TEXT NOT NULL, received_at TEXT NOT NULL)''')
+  c.execute('CREATE INDEX IF NOT EXISTS scanner_receipts_age ON scanner_receipts(received_at)')
   c.execute('''CREATE TABLE IF NOT EXISTS driver_accounts(
    id INTEGER PRIMARY KEY AUTOINCREMENT, login TEXT NOT NULL UNIQUE COLLATE NOCASE,
    display_name TEXT NOT NULL, password_salt TEXT NOT NULL, password_hash TEXT NOT NULL,
    password_iterations INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
    created_at TEXT NOT NULL, updated_at TEXT NOT NULL)''')
+  c.execute('''CREATE TABLE IF NOT EXISTS driver_login_changes(
+   driver_id INTEGER NOT NULL REFERENCES driver_accounts(id) ON DELETE CASCADE,
+   changed_at TEXT NOT NULL, previous_login TEXT NOT NULL)''')
+  c.execute('CREATE INDEX IF NOT EXISTS driver_login_changes_at ON driver_login_changes(driver_id,changed_at)')
   c.execute('''CREATE TABLE IF NOT EXISTS driver_sessions(
    token_hash TEXT PRIMARY KEY, driver_id INTEGER NOT NULL REFERENCES driver_accounts(id) ON DELETE CASCADE,
    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)''')
@@ -83,6 +95,8 @@ def cleanup(c):
  t=now().date(); m=t.month-6; y=t.year
  if m<=0: m+=12; y-=1
  cutoff=date(y,m,min(t.day,calendar.monthrange(y,m)[1])).isoformat()
+ c.execute('DELETE FROM scanner_receipts WHERE received_at<?',(cutoff,))
+ c.execute('DELETE FROM driver_login_changes WHERE changed_at<?',(cutoff,))
  c.execute('DELETE FROM bookings WHERE NOT EXISTS (SELECT 1 FROM legs WHERE legs.booking_id=bookings.id AND legs.date>=?) AND NOT EXISTS (SELECT 1 FROM cancelled_legs WHERE cancelled_legs.booking_id=bookings.id AND cancelled_legs.date>=?)',(cutoff,cutoff)); c.execute('DELETE FROM scud_events WHERE stamp<?',(int(datetime.combine(date.fromisoformat(cutoff),time.min,TZ).timestamp()*1000),)); c.execute('DELETE FROM scud_days WHERE day<?',(cutoff,)); c.execute('DELETE FROM scud_imports WHERE last_day<?',(cutoff,)); c.commit()
 def admin(credentials:HTTPBasicCredentials=Depends(auth)):
  username=credentials.username.encode(); password=credentials.password.encode()
@@ -265,10 +279,14 @@ def update_driver(driver_id:int,data:DriverUpdate):
  with db() as c:
   c.execute('BEGIN IMMEDIATE');old=c.execute('SELECT * FROM driver_accounts WHERE id=?',(driver_id,)).fetchone()
   if not old:raise HTTPException(404,'Аккаунт не найден / Hesap bulunamadı')
-  revoke=('password_hash' in values or ('login' in values and values['login']!=old['login']) or values.get('active') is False)
+  renamed='login' in values and values['login']!=old['login']
+  revoke=('password_hash' in values or renamed or values.get('active') is False)
   values['updated_at']=now().isoformat()
   try:c.execute('UPDATE driver_accounts SET '+','.join(key+'=?' for key in values)+' WHERE id=?',tuple(values.values())+(driver_id,))
   except sqlite3.IntegrityError:raise HTTPException(409,'Логин уже занят / Kullanıcı adı zaten var')
+  if renamed:
+   c.execute('INSERT INTO driver_login_changes(driver_id,changed_at,previous_login) VALUES(?,?,?)',
+             (driver_id,values['updated_at'],old['login']))
   if revoke:c.execute('DELETE FROM driver_sessions WHERE driver_id=?',(driver_id,))
   result=dict(c.execute('SELECT '+DRIVER_FIELDS+' FROM driver_accounts WHERE id=?',(driver_id,)).fetchone());c.commit();return result
 
@@ -496,26 +514,42 @@ def dispatcher_cancel(code:str,body:CancelRequest):
  return cancel_booking(code=code,leg_id=body.leg_id)
 def qrdata(b,legs):
  return {'booking':b['code'],'card':b['card'],'fortune':b['fortune'],'legs':[{'date':x['date'],'time':x['departure'],'number':x['sequence'],'capacity':x['capacity']} for x in legs]}
-def stop_translations():
- with db() as c:
-  translated={x['alias']:x['name_tr'] for x in c.execute('SELECT alias,name_tr FROM stop_aliases')}
-  translated.update({x['name_ru']:x['name_tr'] for x in c.execute('SELECT name_ru,name_tr FROM stops')})
-  return translated
+def stop_translations(c=None):
+ if c is None:
+  with db() as conn:return stop_translations(conn)
+ translated={x['alias']:x['name_tr'] for x in c.execute('SELECT alias,name_tr FROM stop_aliases')}
+ translated.update({x['name_ru']:x['name_tr'] for x in c.execute('SELECT name_ru,name_tr FROM stops')})
+ return translated
 def qr_signature(code):
  digest=hmac.new(os.environ['BUS_FERNET_KEY'].encode(),b'bus-qr-v1:'+code.encode(),hashlib.sha256).digest()[:16]
  return base64.urlsafe_b64encode(digest).decode().rstrip('=')
+def qr_leg_signature(code,leg_id):
+ payload=f'bus-qr-leg-v1:{code}:{leg_id}'.encode()
+ digest=hmac.new(os.environ['BUS_FERNET_KEY'].encode(),payload,hashlib.sha256).digest()[:16]
+ return base64.urlsafe_b64encode(digest).decode().rstrip('=')
+
+def qr_leg_url(request,booking,leg_id):
+ code=booking['code']
+ return f'{qr_origin(request)}{BASE}/check/{code}/{leg_id}/{qr_leg_signature(code,leg_id)}'
+
 def qr_origin(request):
  return os.environ.get('BUS_PUBLIC_URL',str(request.base_url).rstrip('/')).rstrip('/')
 def qr_url(request,b):
  return qr_origin(request)+BASE+'/check/'+b['code']+'/'+qr_signature(b['code'])
-def checked_booking(code,signature):
- if not re.fullmatch(r'BUS-[0-9A-F]{10}',code) or not re.fullmatch(r'[A-Za-z0-9_-]{22}',signature) or not secrets.compare_digest(signature,qr_signature(code)):
+def checked_booking(code,signature,bound_leg_id=None):
+ expected=qr_signature(code) if bound_leg_id is None else qr_leg_signature(code,bound_leg_id)
+ if not re.fullmatch(r'BUS-[0-9A-F]{10}',code) or not re.fullmatch(r'[A-Za-z0-9_-]{22}',signature) or not secrets.compare_digest(signature,expected):
   raise HTTPException(404,'Подтверждение не найдено / Onay bulunamadı')
  with db() as c:
   cleanup(c); c.execute('BEGIN'); b=c.execute('SELECT * FROM bookings WHERE code=?',(code,)).fetchone()
   if not b or b['token'] is None: raise HTTPException(404,'Срок подтверждения истёк / Onay süresi doldu')
   if b['cancelled_at']: raise HTTPException(410,'Бронь отменена / Rezervasyon iptal edildi')
-  return dict(b),booking_legs(c,b)
+  legs=booking_legs(c,b)
+  if bound_leg_id is not None:
+   legs=[x for x in legs if x['id']==bound_leg_id]
+   if not legs:raise HTTPException(404,'Рейс не найден / Sefer bulunamadı')
+   if legs[0]['cancelled']:raise HTTPException(410,'Рейс отменён / Sefer iptal edildi')
+  return dict(b),legs
 @app.post(BASE+'/check/{code}/{signature}/cancel')
 def cancel_from_lookup(code:str,signature:str,body:CancelRequest,request:Request):
  if not body.confirm:raise HTTPException(400,'Необходимо подтверждение / Onay gerekli')
@@ -524,29 +558,69 @@ def cancel_from_lookup(code:str,signature:str,body:CancelRequest,request:Request
  booking,_=checked_booking(code,signature)
  return cancel_booking(token=booking['token'],expected_code=code,leg_id=body.leg_id)
 
+@app.get(BASE+'/check/{code}/{bound_leg_id:int}/{signature}',response_class=HTMLResponse)
 @app.get(BASE+'/check/{code}/{signature}',response_class=HTMLResponse)
-def public_check(code:str,signature:str,request:Request):
- try: b,legs=checked_booking(code,signature)
+def public_check(code:str,signature:str,request:Request,bound_leg_id:int|None=None):
+ try: b,legs=checked_booking(code,signature,bound_leg_id)
  except HTTPException as exc:
   heading='БРОНЬ ОТМЕНЕНА / REZERVASYON İPTAL EDİLDİ' if exc.status_code==410 else 'ПОДТВЕРЖДЕНИЕ НЕДОСТУПНО / ONAY KULLANILAMIYOR'
   return HTMLResponse('<!doctype html><html><head>'+STYLE+'</head><body><main><div class="alert">'+heading+'</div></main></body></html>',status_code=exc.status_code)
- can_cancel=is_cancellable(b,legs)
+ can_cancel=bound_leg_id is None and is_cancellable(b,legs)
  lookup_cancel=can_cancel and lookup_can_cancel(request,code)
  cancel_hidden='' if lookup_cancel else ' hidden'
  translations=stop_translations()
  def point(value):
   ru=html.escape(value); tr=html.escape(translations.get(value,value))
   return ru if ru==tr else ru+' / '+tr
- route_html=''.join('<div class="card"><b>'+point(x['origin'])+' → '+point(x['destination'])+'</b><p>'+html.escape(x['date'])+' · <strong>'+html.escape(x['departure'][:5])+'</strong></p><span class="muted">'+html.escape(x['route_name'])+'<br><span class="check-seat-label">Запись / Kayıt</span>: '+str(x['sequence'])+' / '+str(x['capacity'])+'</span>'+('<p class="check-cancelled-leg">Отменён / İptal edildi</p>' if x['cancelled'] else '')+('<p class="check-boarded-leg">Посадка отмечена / Biniş kaydedildi</p>' if x.get('boarded_at') else '')+('<button class="secondary check-cancel-one"'+cancel_hidden+' onclick="openCancel('+str(x['id'])+')">Отменить рейс</button>' if not x['cancelled'] and not x.get('boarded_at') and dt(x['date'],x['departure'])>now() else '')+('<p>'+html.escape(x['comment'])+'</p>' if x['comment'] else '')+'</div>' for x in legs)
+ path=BASE+'/check/'+code+'/'+(str(bound_leg_id)+'/' if bound_leg_id is not None else '')+signature
+ def leg_downloads(leg):
+  if len(legs)<2 or leg['cancelled']:return ''
+  return '<div class="row">'+''.join(
+   f'<button class="secondary" onclick="downloadCheck(&quot;{fmt}&quot;,{leg["id"]})">↓ {fmt.upper()}</button>'
+   for fmt in ('pdf','jpg'))+'</div>'
+ route_html=''.join('<div class="card"><b>'+point(x['origin'])+' → '+point(x['destination'])+'</b><p>'+html.escape(x['date'])+' · <strong>'+html.escape(x['departure'][:5])+'</strong></p><span class="muted">'+html.escape(x['route_name'])+'<br><span class="check-seat-label">Запись / Kayıt</span>: '+str(x['sequence'])+' / '+str(x['capacity'])+'</span>'+('<p class="check-cancelled-leg">Отменён / İptal edildi</p>' if x['cancelled'] else '')+('<p class="check-boarded-leg">Посадка отмечена / Biniş kaydedildi</p>' if x.get('boarded_at') else '')+('<button class="secondary check-cancel-one"'+cancel_hidden+' onclick="openCancel('+str(x['id'])+')">Отменить рейс</button>' if not x['cancelled'] and not x.get('boarded_at') and dt(x['date'],x['departure'])>now() else '')+('<p>'+html.escape(x['comment'])+'</p>' if x['comment'] else '')+(f'<img class="qr" data-leg-id="{x["id"]}" src="{path}/qr?leg_id={x["id"]}" alt="QR">' if not x['cancelled'] else '')+leg_downloads(x)+'</div>' for x in legs)
  direction='⇄ В ОБЕ СТОРОНЫ / GİDİŞ-DÖNÜŞ' if len(legs)>1 else '→ В ОДНУ СТОРОНУ / TEK YÖN'
- path=BASE+'/check/'+code+'/'+signature
  lang=b['lang'] if b['lang'] in ('ru','tr','kk','tk','zh') else 'ru'
- page='<!doctype html><html><head>'+STYLE+'<title>Подтверждение / Onay</title></head><body><header><span class="brand"><img src="/bus/logo.png" alt="TSM ENERJİ"><span class="brand-label">🚌 BUS</span></span><select id="languageSelect" class="headbutton language-select" aria-label="Language / Язык" onchange="setCheckLang(this.value)"><option value="tr">🇹🇷 Türkçe</option><option value="ru">🇷🇺 Русский</option><option value="ky">🇰🇬 Кыргызча</option><option value="uz">🇺🇿 O‘zbekcha</option><option value="tg">🇹🇯 Тоҷикӣ</option><option value="kk">🇰🇿 Қазақша</option><option value="tk">🇹🇲 Türkmençe</option><option value="en">🇬🇧 English</option><option value="zh">🇨🇳 简体中文</option></select></header><main><div class="box"><div class="success" id="checkOk">✓ ПОСАДКА РАЗРЕШЕНА<br>BİNİŞ ONAYLANDI</div><div class="direction" id="checkDirection">'+direction+'</div>'+route_html+'<p><b id="checkCardLabel">Пропуск / Kart:</b> '+html.escape(b['card'])+'</p><p><b id="checkCodeLabel">Бронь / Rezervasyon:</b> '+html.escape(b['code'])+'</p><div class="fortune"><b id="checkFortuneLabel">Пожелание / Dilek</b><br><span id="checkFortuneText">'+html.escape(b['fortune'])+'<br>'+html.escape(fortune_tr(b['fortune']))+'</span></div><img class="qr" src="'+path+'/qr" alt="QR"><label id="fileLangLabel" for="fileLang">Язык файла / Dosya dili</label><select id="fileLang"><option value="ru"'+(' selected' if lang=='ru' else '')+'>Русский</option><option value="tr"'+(' selected' if lang=='tr' else '')+'>Türkçe</option><option value="kk"'+(' selected' if lang=='kk' else '')+'>Қазақша</option><option value="tk"'+(' selected' if lang=='tk' else '')+'>Türkmençe</option><option value="zh"'+(' selected' if lang=='zh' else '')+'>🇨🇳 简体中文</option></select><div class="row" style="margin:10px 0"><button onclick="downloadCheck(\'pdf\')">↓ PDF</button><button onclick="downloadCheck(\'jpg\')">↓ JPG</button></div><button class="secondary" id="cancelOpen"'+cancel_hidden+' onclick="openCancel()">Отменить бронь / Rezervasyonu iptal et</button><div id="cancelMsg" role="status"></div></div></main>'+CANCEL_DIALOG
- return page+'<script src="/bus/passenger-i18n.js?v=20261119-cancel"></script>'+CHECK_SCRIPT.replace('/*CARD*/',json.dumps(b['card']).replace('<','\\u003c')).replace('/*CODE*/',json.dumps(b['code'])).replace('/*SIGNATURE*/',json.dumps(signature)).replace('/*CAN_CANCEL*/',json.dumps(can_cancel)).replace('/*LOOKUP_CANCEL*/',json.dumps(lookup_cancel)).replace('/*BOOKING_LANG*/',json.dumps(b['lang'])).replace('/*LEG_COUNT*/',str(len(legs))).replace('/*FORTUNES*/',json.dumps({'ru':b['fortune'],'tr':fortune_tr(b['fortune']),'kk':fortune_localized(b['fortune'],'kk'),'tk':fortune_localized(b['fortune'],'tk'),'zh':fortune_localized(b['fortune'],'zh')},ensure_ascii=False).replace('<','\\u003c'))+'</body></html>'
-def qr_image(b,legs,url,max_pixels=None):
+ page='<!doctype html><html><head>'+STYLE+'<title>Подтверждение / Onay</title></head><body><header><span class="brand"><img src="/bus/logo.png" alt="TSM ENERJİ"><span class="brand-label">🚌 BUS</span></span><select id="languageSelect" class="headbutton language-select" aria-label="Language / Язык" onchange="setCheckLang(this.value)"><option value="tr">🇹🇷 Türkçe</option><option value="ru">🇷🇺 Русский</option><option value="ky">🇰🇬 Кыргызча</option><option value="uz">🇺🇿 O‘zbekcha</option><option value="tg">🇹🇯 Тоҷикӣ</option><option value="kk">🇰🇿 Қазақша</option><option value="tk">🇹🇲 Türkmençe</option><option value="en">🇬🇧 English</option><option value="zh">🇨🇳 简体中文</option></select></header><main><div class="box"><div class="success" id="checkOk">✓ ПОСАДКА РАЗРЕШЕНА<br>BİNİŞ ONAYLANDI</div><div class="direction" id="checkDirection">'+direction+'</div>'+route_html+'<p><b id="checkCardLabel">Пропуск / Kart:</b> '+html.escape(b['card'])+'</p><p><b id="checkCodeLabel">Бронь / Rezervasyon:</b> '+html.escape(b['code'])+'</p><div class="fortune"><b id="checkFortuneLabel">Пожелание / Dilek</b><br><span id="checkFortuneText">'+html.escape(b['fortune'])+'<br>'+html.escape(fortune_tr(b['fortune']))+'</span></div><label id="fileLangLabel" for="fileLang">Язык файла / Dosya dili</label><select id="fileLang"><option value="ru"'+(' selected' if lang=='ru' else '')+'>Русский</option><option value="tr"'+(' selected' if lang=='tr' else '')+'>Türkçe</option><option value="kk"'+(' selected' if lang=='kk' else '')+'>Қазақша</option><option value="tk"'+(' selected' if lang=='tk' else '')+'>Türkmençe</option><option value="zh"'+(' selected' if lang=='zh' else '')+'>🇨🇳 简体中文</option></select><div class="row" style="margin:10px 0"><button onclick="downloadCheck(\'pdf\')">↓ PDF</button><button onclick="downloadCheck(\'jpg\')">↓ JPG</button></div><button class="secondary" id="cancelOpen"'+cancel_hidden+' onclick="openCancel()">Отменить бронь / Rezervasyonu iptal et</button><div id="cancelMsg" role="status"></div></div></main>'+CANCEL_DIALOG
+ return page+'<script src="/bus/passenger-i18n.js?v=20261119-cancel"></script>'+CHECK_SCRIPT.replace('/*CHECK_PATH*/',json.dumps(path)).replace('/*CARD*/',json.dumps(b['card']).replace('<','\\u003c')).replace('/*CODE*/',json.dumps(b['code'])).replace('/*SIGNATURE*/',json.dumps(signature)).replace('/*CAN_CANCEL*/',json.dumps(can_cancel)).replace('/*LOOKUP_CANCEL*/',json.dumps(lookup_cancel)).replace('/*BOOKING_LANG*/',json.dumps(b['lang'])).replace('/*LEG_COUNT*/',str(len(legs))).replace('/*FORTUNES*/',json.dumps({'ru':b['fortune'],'tr':fortune_tr(b['fortune']),'kk':fortune_localized(b['fortune'],'kk'),'tk':fortune_localized(b['fortune'],'tk'),'zh':fortune_localized(b['fortune'],'zh')},ensure_ascii=False).replace('<','\\u003c'))+'</body></html>'
+def qr_image(url,max_pixels=None):
  q=qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_L,box_size=5,border=4); q.add_data(url); q.make(fit=True)
  if max_pixels: q.box_size=max(1,max_pixels//(q.modules_count+q.border*2))
  return q.make_image(fill_color='black',back_color='white').convert('RGB')
+
+def qr_legs(legs,leg_id=None):
+ selected=[leg for leg in legs if not leg.get('cancelled') and (leg_id is None or leg['id']==leg_id)]
+ if not selected:raise HTTPException(404,'Рейс не найден / Sefer bulunamadı')
+ return selected
+
+def draw_qr_caption(draw,leg,center,y,width,point):
+ label=point(leg['origin'])+' → '+point(leg['destination'])
+ path='/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
+ if re.search(r'[\u3400-\u9fff]',label):path='/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc'
+ # Reserve the date line even when both supported 80-character stop names wrap.
+ for size in range(26,11,-2):
+  font=ImageFont.truetype(path,size);lines=[];line=''
+  for char in label:
+   if line and draw.textlength(line+char,font=font)>width:lines.append(line);line=''
+   line+=char
+  lines.append(line)
+  if (len(lines)+1)*(size+7)<=200:break
+ for line in lines:
+  draw.text((center,y),line,font=font,fill='#143350',anchor='ma');y+=size+7
+ draw.text((center,y),leg['date']+' · '+leg['departure'][:5],font=font,fill='#07549b',anchor='ma')
+
+def boarding_png(b,legs,request,leg_id=None):
+ legs=qr_legs(legs,leg_id)
+ if len(legs)==1:image=qr_image(qr_leg_url(request,b,legs[0]['id']))
+ else:
+  # Aggregate image links are also used by dispatcher confirmations.
+  image=Image.new('RGB',(640,680*len(legs)),'white');draw=ImageDraw.Draw(image)
+  stops=stop_translations() if b['lang']=='tr' else {}
+  for i,leg in enumerate(legs):
+   q=qr_image(qr_leg_url(request,b,leg['id']),460)
+   y=680*i;image.paste(q,((640-q.width)//2,y))
+   draw_qr_caption(draw,leg,320,y+465,608,lambda value:stops.get(value,value))
+ out=io.BytesIO();image.save(out,format='PNG');return Response(out.getvalue(),media_type='image/png')
 @app.get(BASE+'/ticket/{token}',response_class=HTMLResponse)
 def ticket(token:str):
  b,legs=ticketdata(token,allow_cancelled=True); data={'code':b['code'],'card':b['card'],'fortune':b['fortune'],'fortune_tr':fortune_tr(b['fortune']),'fortune_kk':fortune_localized(b['fortune'],'kk'),'fortune_tk':fortune_localized(b['fortune'],'tk'),'fortune_zh':fortune_localized(b['fortune'],'zh'),'legs':legs,'lang':b['lang'],'expires':b['expires'],'token':token,'cancelled':bool(b['cancelled_at']),'can_cancel':is_cancellable(b,legs),'stop_translations':stop_translations()}; return TICKET.replace('/*DATA*/',json.dumps(data,ensure_ascii=False).replace('<','\\u003c'))
@@ -554,9 +628,9 @@ def ticket(token:str):
 def ticket_comments(token:str):
  b,legs=ticketdata(token,allow_cancelled=True); return {'code':b['code'],'comments':[{"id":x['id'],"comment":x['comment'],"cancelled":x['cancelled'],"boarded_at":x.get('boarded_at')} for x in legs],'cancelled':bool(b['cancelled_at']),'can_cancel':is_cancellable(b,legs)}
 @app.get(BASE+'/ticket/{token}/qr')
-def qr(token:str,request:Request):
- b,legs=ticketdata(token); out=io.BytesIO(); qr_image(b,legs,qr_url(request,b)).save(out,format='PNG'); return Response(out.getvalue(),media_type='image/png')
-def ticket_image(b,legs,url,stop_map=None):
+def qr(token:str,request:Request,leg_id:int|None=None):
+ b,legs=ticketdata(token);return boarding_png(b,legs,request,leg_id)
+def ticket_image(b,legs,request,stop_map=None):
  # Fixed 9:16 canvas; the text area shrinks as needed, while the QR remains large.
  W,H=1080,1920
  im=Image.new('RGB',(W,H),'#f3f7fb'); draw=ImageDraw.Draw(im)
@@ -624,26 +698,31 @@ def ticket_image(b,legs,url,stop_map=None):
  im.paste(body,((W-body.width)//2,295),body)
  qr_label={'kk':'QR-КОДТЫ КӨРСЕТІҢІЗ','tk':'QR KODY GÖRKEZIŇ','zh':'请出示二维码'}.get(b['lang'],'QR KODU GÖSTERİN' if tr else 'ПОКАЖИТЕ QR-КОД')
  draw.text((W/2,1130),qr_label,font=B(30),fill='#456478',anchor='ma')
- q=qr_image(b,legs,url,max_pixels=615)
- im.paste(q,((W-q.width)//2,1185))
+ for i,leg in enumerate(legs):
+  width=W//len(legs);center=width*i+width//2
+  q=qr_image(qr_leg_url(request,b,leg['id']),min(615,width-58))
+  im.paste(q,(center-q.width//2,1185))
+  if len(legs)>1:draw_qr_caption(draw,leg,center,1680,width-36,point)
  return im
 @app.get(BASE+'/ticket/{token}/download/{fmt}')
-def download(token:str,fmt:str,request:Request,lang:str=''):
+def download(token:str,fmt:str,request:Request,lang:str='',leg_id:int|None=None):
  if fmt not in ['jpg','pdf']: raise HTTPException(404)
- b,legs=ticketdata(token);return render_download(b,[x for x in legs if not x.get('cancelled')],fmt,request,lang)
+ b,legs=ticketdata(token);return render_download(b,qr_legs(legs,leg_id),fmt,request,lang)
 def render_download(b,legs,fmt,request,lang=''):
- b['lang']=lang if lang in ['ru','tr','kk','tk','zh'] else b['lang']; im=ticket_image(b,legs,qr_url(request,b),stop_translations()); out=io.BytesIO()
+ b['lang']=lang if lang in ['ru','tr','kk','tk','zh'] else b['lang']; im=ticket_image(b,legs,request,stop_translations()); out=io.BytesIO()
  if fmt=='jpg': im.save(out,'JPEG',quality=92); typ='image/jpeg'
  else:
   cv=canvas.Canvas(out,pagesize=(324,576)); cv.drawImage(ImageReader(im),0,0,width=324,height=576); cv.showPage(); cv.save(); typ='application/pdf'
  return Response(out.getvalue(),media_type=typ,headers={'Content-Disposition':f'attachment; filename="{b["code"]}.{fmt}"'})
+@app.get(BASE+'/check/{code}/{bound_leg_id:int}/{signature}/qr')
 @app.get(BASE+'/check/{code}/{signature}/qr')
-def check_qr(code:str,signature:str,request:Request):
- b,legs=checked_booking(code,signature); out=io.BytesIO();qr_image(b,legs,qr_url(request,b)).save(out,format='PNG');return Response(out.getvalue(),media_type='image/png')
+def check_qr(code:str,signature:str,request:Request,leg_id:int|None=None,bound_leg_id:int|None=None):
+ b,legs=checked_booking(code,signature,bound_leg_id);return boarding_png(b,legs,request,leg_id)
+@app.get(BASE+'/check/{code}/{bound_leg_id:int}/{signature}/download/{fmt}')
 @app.get(BASE+'/check/{code}/{signature}/download/{fmt}')
-def check_download(code:str,signature:str,fmt:str,request:Request,lang:str=''):
+def check_download(code:str,signature:str,fmt:str,request:Request,lang:str='',leg_id:int|None=None,bound_leg_id:int|None=None):
  if fmt not in ('jpg','pdf'):raise HTTPException(404)
- b,legs=checked_booking(code,signature);return render_download(b,[x for x in legs if not x.get('cancelled')],fmt,request,lang)
+ b,legs=checked_booking(code,signature,bound_leg_id);return render_download(b,qr_legs(legs,leg_id),fmt,request,lang)
 @app.get(BASE+'/api/admin/whitelist',dependencies=[Depends(admin)])
 def whitelist_get():
  with db() as c: return {'cards':[r['card'] for r in c.execute('SELECT card FROM allowed_cards ORDER BY card')]}
@@ -784,12 +863,12 @@ def admin_qrcodes(q:str='',trip_date:str='',trip_time:str='',status:str='all',of
   return {'items':items,'total':total,'offset':offset,'limit':30}
 
 @app.get(BASE+'/api/admin/qrcodes/{code}/image',dependencies=[Depends(admin)])
-def admin_qr_image(code:str,request:Request):
+def admin_qr_image(code:str,request:Request,leg_id:int|None=None):
  with db() as c:
   cleanup(c);b=c.execute('SELECT * FROM bookings WHERE code=? AND token IS NOT NULL AND cancelled_at IS NULL',(code,)).fetchone()
   if not b:raise HTTPException(404,'Срок действия истёк / Süresi doldu')
   legs=[dict(x) for x in c.execute('SELECT * FROM legs WHERE booking_id=? ORDER BY date,departure',(b['id'],))]
-  out=io.BytesIO();qr_image(b,legs,qr_url(request,b)).save(out,format='PNG');return Response(out.getvalue(),media_type='image/png')
+ return boarding_png(b,legs,request,leg_id)
 
 def validated_stop_values(data):
  ru=data.name_ru.strip();tr=data.name_tr.strip()
@@ -909,70 +988,288 @@ class Verify(BaseModel):
  record:bool=True
  leg_id:int|None=None
  source:str='qr'
+ booking_code:StrictStr|None=Field(default=None,pattern=r'^BUS-[0-9A-F]{10}$')
+class ScannerEvent(Verify):
+ token:StrictStr=Field(max_length=8192)
+ event_id:UUID
+ driver_id:int=Field(gt=0,le=2**63-1)
+ leg_id:int|None=Field(default=None,gt=0,le=2**63-1)
+ scanned_at:datetime
+ card:StrictStr|None=Field(default=None,pattern=r'^[0-9]{4,12}$')
+ reconcile_only:StrictBool=False
+ offline_grant:StrictStr|None=Field(default=None,max_length=16384)
 @app.post(BASE+'/api/scanner/unlock')
 def scanner_unlock():
  raise HTTPException(410,DRIVER_SESSION_ERROR)
-@app.post(BASE+'/api/admin/verify',dependencies=[Depends(admin)])
-def verify(v:Verify,request:Request):
- value=v.token.strip()
+def qr_origins(request):
+ values=[qr_origin(request)]+os.environ.get('BUS_QR_ALLOWED_ORIGINS','').split(',')
+ parsed=[urlsplit(value.strip()) for value in values if value.strip()]
+ return sorted({o.scheme+'://'+o.netloc.lower() for o in parsed if o.scheme in ('http','https') and o.netloc})
+
+def qr_credential(value,request,*,bad_signature_status):
+ value=value.strip()
  try:
   parsed=urlsplit(value)
-  origins=[urlsplit(x.strip().rstrip('/')) for x in [qr_origin(request)]+os.environ.get('BUS_QR_ALLOWED_ORIGINS','').split(',') if x.strip()]
+  origins=qr_origins(request)
  except ValueError: raise HTTPException(400,'Недействительный QR / Geçersiz QR')
- match=re.fullmatch(re.escape(BASE)+r'/check/(BUS-[0-9A-F]{10})/([A-Za-z0-9_-]{22})',parsed.path)
- if parsed.scheme in ('https','http') and any(parsed.scheme==o.scheme and parsed.netloc.lower()==o.netloc.lower() for o in origins) and not parsed.query and not parsed.fragment and match:
-  b,legs=checked_booking(*match.groups())
-  return {'code':b['code'],'card':b['card'],'fortune':b['fortune'],'fortune_tr':fortune_tr(b['fortune']),'legs':legs}
- try: data=json.loads(cipher.decrypt(value.encode()).decode())
- except (InvalidToken,ValueError): raise HTTPException(400,'Недействительный QR / Geçersiz QR')
- if not isinstance(data,dict):raise HTTPException(400,'Недействительный QR / Geçersiz QR')
+ match=re.fullmatch(re.escape(BASE)+r'/check/(BUS-[0-9A-F]{10})/(?:([1-9][0-9]{0,18})/)?([A-Za-z0-9_-]{22})',parsed.path)
+ if parsed.scheme in ('https','http') and parsed.scheme+'://'+parsed.netloc.lower() in origins and not parsed.query and not parsed.fragment and match:
+  code,leg,signature=match.groups()
+  leg_id=int(leg) if leg else None
+  expected=qr_leg_signature(code,leg_id) if leg else qr_signature(code)
+  if not secrets.compare_digest(signature,expected):raise HTTPException(bad_signature_status,'Подтверждение не найдено / Onay bulunamadı')
+  return code,leg_id,None
+ try:data=json.loads(cipher.decrypt(value.encode()).decode())
+ except (InvalidToken,ValueError):raise HTTPException(400,'Недействительный QR / Geçersiz QR')
+ if not isinstance(data,dict) or not isinstance(data.get('booking'),str):raise HTTPException(400,'Недействительный QR / Geçersiz QR')
+ return data['booking'],None,data
+
+def qr_booking(c,v,request,at,received,*,queued=False,admin_check=False,offline=False):
+ code,signed_leg_id,legacy=qr_credential(v.token,request,bad_signature_status=404 if admin_check else 400)
+ b=c.execute('SELECT * FROM bookings WHERE code=?',(code,)).fetchone()
+ if not b:raise HTTPException(404,'Бронь не найдена или срок истёк / Rezervasyon bulunamadı veya süresi doldu')
+ expires=datetime.fromisoformat(b['expires'])
+ if at>=expires or (received>=expires and not offline) or (b['token'] is None and not (offline and received>=expires)) or (queued and at<datetime.fromisoformat(b['created'])):
+  raise HTTPException(404,'Бронь не найдена или срок истёк / Rezervasyon bulunamadı veya süresi doldu')
+ if b['cancelled_at']:raise HTTPException(410,'Бронь отменена / Rezervasyon iptal edildi')
+ legs=booking_legs(c,b)
+ if signed_leg_id is not None:
+  legs=[leg for leg in legs if leg['id']==signed_leg_id]
+  if not legs:raise HTTPException(404,'Рейс не найден / Sefer bulunamadı')
+  if len(legs)!=1 or legs[0]['cancelled']:raise HTTPException(410,'Рейс отменён / Sefer iptal edildi')
+ if legacy is not None:
+  active=[leg for leg in legs if not leg['cancelled']]
+  if legacy!=qrdata(b,active) and (admin_check or legacy!=qrdata(b,legs)):raise HTTPException(400,'Данные не совпадают / Bilgiler uyuşmuyor')
+  if admin_check:legs=active
+ if not admin_check and signed_leg_id is None and len(legs)>1:
+  raise HTTPException(409,'Требуется QR рейса / Sefer QR kodu gerekli')
+ return b,legs
+
+@app.post(BASE+'/api/admin/verify',dependencies=[Depends(admin)])
+def verify(v:Verify,request:Request):
  with db() as c:
-  cleanup(c); b=c.execute('SELECT * FROM bookings WHERE code=?',(data.get('booking'),)).fetchone()
-  if not b or b['token'] is None: raise HTTPException(404,'Бронь не найдена или срок истёк / Rezervasyon bulunamadı veya süresi doldu')
-  if b['cancelled_at']: raise HTTPException(410,'Бронь отменена / Rezervasyon iptal edildi')
-  legs=[dict(x) for x in c.execute('SELECT * FROM legs WHERE booking_id=? ORDER BY date,departure',(b['id'],))]; expected=qrdata(b,legs)
-  if data!=expected: raise HTTPException(400,'Данные не совпадают / Bilgiler uyuşmuyor')
+  cleanup(c);c.execute('BEGIN');current=now()
+  b,legs=qr_booking(c,v,request,current,current,admin_check=True)
   return {'code':b['code'],'card':b['card'],'fortune':b['fortune'],'fortune_tr':fortune_tr(b['fortune']),'legs':legs}
-@app.post(BASE+'/api/scanner/verify')
-def scanner_verify(v:Verify,request:Request):
- if v.record:
-  with db() as c:require_driver(c,request)
- if not v.token or len(v.token)>8192:return {'allowed':False,'reason':'invalid'}
+
+SCANNER_CLOCK_TOLERANCE=timedelta(minutes=2)
+
+ARCHIVE_HORIZON=timedelta(hours=24)
+OFFLINE_DELIVERY_LIMIT=timedelta(days=7)
+ARCHIVE_GRANT_PREFIX=b'bus-boarding-archive-v1:'
+
+def scanner_leg(leg,translations):
+ departure=dt(leg['date'],leg['departure'])
+ start=departure-timedelta(minutes=20)
+ end=departure+timedelta(minutes=20)
+ return {'id':leg['id'],'direction':leg['direction'],'route_id':leg['route_id'],'route_name':leg['route_name'],
+         'date':leg['date'],'departure':leg['departure'],'origin':leg['origin'],'destination':leg['destination'],
+         'origin_tr':translations.get(leg['origin'],leg['origin']),'destination_tr':translations.get(leg['destination'],leg['destination']),
+         'window_start':start.isoformat(),'window_end':end.isoformat()},start,end
+
+def path_hash(path):
+ return hashlib.sha256(path.encode()).hexdigest()
+
+@app.get(BASE+'/api/scanner/archive')
+def scanner_archive(request:Request):
+ with db() as c:
+  c.execute('BEGIN')
+  driver=require_driver(c,request)
+  issued=now()
+  session=c.execute('SELECT expires_at FROM driver_sessions WHERE token_hash=?',(driver_token_hash(request),)).fetchone()
+  # Session expiry is exclusive. After a later login under the same driver ID
+  # an already captured event remains deliverable with its original grant.
+  session_end=datetime.fromtimestamp(session['expires_at'],TZ)-timedelta(microseconds=1)
+  until=min(issued+ARCHIVE_HORIZON,session_end)
+  # Include windows that cross midnight in either direction.
+  days=((issued-timedelta(minutes=20)).date().isoformat(),(until+timedelta(minutes=20)).date().isoformat())
+  translations=stop_translations(c)
+  rows=c.execute('''SELECT l.*,b.code,b.created,b.expires,bd.boarded_at,
+      NOT EXISTS (SELECT 1 FROM legs other WHERE other.booking_id=b.id AND other.id!=l.id) AND
+      NOT EXISTS (SELECT 1 FROM cancelled_legs old WHERE old.booking_id=b.id) AS one_way
+      FROM legs l JOIN bookings b ON b.id=l.booking_id LEFT JOIN boardings bd ON bd.leg_id=l.id
+      WHERE l.date BETWEEN ? AND ? AND b.token IS NOT NULL AND b.cancelled_at IS NULL
+      ORDER BY l.date,l.departure,l.id''',days)
+  by_card={};items=[]
+  for row in rows:
+   item,start,end=scanner_leg(row,translations)
+   # Capture must also fall inside the original reservation and archive lifetime.
+   start=max(start,datetime.fromisoformat(row['created']))
+   end=min(end,until,datetime.fromisoformat(row['expires'])-timedelta(microseconds=1))
+   if end<issued or start>until or start>end:continue
+   path=f"{BASE}/check/{row['code']}/"
+   hashes=[path_hash(path+str(row['id'])+'/'+qr_leg_signature(row['code'],row['id']))]
+   booking_hash=path_hash(path+qr_signature(row['code']))
+   if row['one_way']:hashes.append(booking_hash)
+   else:item['booking_qr_hash']=booking_hash
+   item.update(window_start=start.isoformat(),window_end=end.isoformat(),booking_code=row['code'],card=row['card'],
+               boarded_at=row['boarded_at'],qr_hashes=hashes)
+   by_card.setdefault(row['card'],[]).append((row['id'],start,end))
+   items.append(item)
+  # Even an archived cancellation can overlap a live leg. A card number by
+  # itself then cannot distinguish the intended trip, just as at the live gate.
+  old_rows=c.execute('''SELECT cl.card,cl.date,cl.departure FROM cancelled_legs cl JOIN bookings b ON b.id=cl.booking_id
+                        WHERE cl.date BETWEEN ? AND ? AND b.expires>?''',(*days,issued.isoformat()))
+  for old in old_rows:
+   if old['card'] in by_card:
+    departure=dt(old['date'],old['departure'])
+    by_card[old['card']].append((None,departure-timedelta(minutes=20),departure+timedelta(minutes=20)))
+  for item in items:
+   start=datetime.fromisoformat(item['window_start']);end=datetime.fromisoformat(item['window_end'])
+   conflicts=sorted((max(start,a),min(end,b)) for leg,a,b in by_card[item['card']]
+                    if leg!=item['id'] and a<=end and b>=start)
+   # Multiple cancelled/rebooked attempts can describe the same window.
+   merged=[]
+   for begin,finish in conflicts:
+    if merged and begin<=merged[-1][1]:
+     merged[-1]=(merged[-1][0],max(merged[-1][1],finish))
+    else:merged.append((begin,finish))
+   item['manual_exclusions']=[(a.isoformat(),b.isoformat()) for a,b in merged]
+   claim={k:item[k] for k in ('id','booking_code','card','route_id','direction','date','departure',
+                               'window_start','window_end','manual_exclusions')}
+   claim.update(driver_id=driver['id'],issued_at=issued.isoformat(),valid_until=until.isoformat())
+   item['offline_grant']=cipher.encrypt(ARCHIVE_GRANT_PREFIX+json.dumps(claim,separators=(',',':')).encode()).decode()
+  return {'driver_id':driver['id'],'issued_at':issued.isoformat(),'valid_until':until.isoformat(),
+          'qr_origins':qr_origins(request),'items':items}
+
+def offline_claim(v,driver,scanned,received):
  try:
-  parsed=urlsplit(v.token.strip());signed=re.fullmatch(re.escape(BASE)+r'/check/(BUS-[0-9A-F]{10})/([A-Za-z0-9_-]{22})',parsed.path)
-  if signed and not secrets.compare_digest(signed.group(2),qr_signature(signed.group(1))):return {'allowed':False,'reason':'invalid'}
- except ValueError:return {'allowed':False,'reason':'invalid'}
- try: booking=verify(v,request)
- except HTTPException as exc:
-  return {'allowed':False,'reason':'cancelled' if exc.status_code==410 else 'expired' if exc.status_code==404 else 'invalid'}
- current=now(); trips=[]; permitted=[];stop_map=stop_translations()
- for leg in booking['legs']:
-  if leg.get('cancelled'):continue
-  departure=dt(leg['date'],leg['departure']);start=departure-timedelta(minutes=20);end=departure+timedelta(minutes=20)
-  item={'id':leg['id'],'date':leg['date'],'departure':leg['departure'],'origin':leg['origin'],'destination':leg['destination'],
-        'origin_tr':stop_map.get(leg['origin'],leg['origin']),'destination_tr':stop_map.get(leg['destination'],leg['destination']),
-        'window_start':start.isoformat(),'window_end':end.isoformat()}
-  trips.append(item)
-  if start<=current<=end:permitted.append((item,end))
- if not permitted:return {'allowed':False,'reason':'outside_window','card':booking['card'],'legs':trips,'checked_at':current.isoformat()}
- if v.leg_id is not None:
-  permitted=[item for item in permitted if item[0]['id']==v.leg_id]
-  if not permitted:return {'allowed':False,'reason':'outside_window','card':booking['card'],'legs':trips}
- if len(permitted)>1:return {'allowed':False,'reason':'choose_trip','card':booking['card'],'choices':[x for x,_ in permitted]}
- selected,ends_at=permitted[0];remaining=max(0,int((ends_at-current).total_seconds()*1000))
- result={'allowed':True,'card':booking['card'],'legs':[selected],'checked_at':current.isoformat(),'remaining_ms':remaining}
+  raw=cipher.decrypt(v.offline_grant.encode())
+  if not raw.startswith(ARCHIVE_GRANT_PREFIX):return None,'invalid_offline_grant'
+  claim=json.loads(raw[len(ARCHIVE_GRANT_PREFIX):])
+ except (InvalidToken,ValueError):return None,'invalid_offline_grant'
+ if (claim['driver_id']!=driver['id'] or claim['id']!=v.leg_id or claim['booking_code']!=v.booking_code or
+     (v.source=='manual' and (v.card!=claim['card'] or v.token))):
+  return None,'invalid_offline_grant'
+ issued=datetime.fromisoformat(claim['issued_at'])
+ if not (issued-SCANNER_CLOCK_TOLERANCE<=scanned<=datetime.fromisoformat(claim['valid_until']) and
+         received-OFFLINE_DELIVERY_LIMIT<=scanned<=received+SCANNER_CLOCK_TOLERANCE):
+  return None,'invalid_scan_time'
+ if not datetime.fromisoformat(claim['window_start'])<=scanned<=datetime.fromisoformat(claim['window_end']):
+  return None,'outside_window'
+ if v.source=='manual' and any(datetime.fromisoformat(a)<=scanned<=datetime.fromisoformat(b) for a,b in claim['manual_exclusions']):
+  return None,'trip_qr_required'
+ return claim,None
+
+def manual_bookings(c,v,scanned,received,offline):
+ # Narrow by the indexed card and validity at capture time before loading legs.
+ sql='''SELECT * FROM bookings WHERE card=? AND julianday(created)<=julianday(?)
+        AND julianday(expires)>=julianday(?)'''
+ latest=scanned if offline else max(scanned,received)
+ params=[v.card,scanned.isoformat(),latest.isoformat()]
+ result=[]
+ for booking in c.execute(sql,params):
+  expires=datetime.fromisoformat(booking['expires'])
+  if datetime.fromisoformat(booking['created'])<=scanned and latest<expires and (booking['token'] is not None or (offline and received>=expires)):
+   result.append((booking,booking_legs(c,booking)))
+ return result
+
+def boarding_result(c,v,request,driver,scanned,received,claim=None):
+ queued=isinstance(v,ScannerEvent)
+ manual_card=queued and v.card is not None
+ if manual_card:
+  bookings=manual_bookings(c,v,scanned,received,claim is not None)
+  if not bookings:return {'allowed':False,'reason':'expired'}
+ else:
+  if not v.token or len(v.token)>8192:return {'allowed':False,'reason':'invalid'}
+  try:bookings=[qr_booking(c,v,request,scanned,received,queued=queued,offline=claim is not None)]
+  except HTTPException as exc:
+   return {'allowed':False,'reason':{410:'cancelled',404:'expired',409:'trip_qr_required'}.get(exc.status_code,'invalid')}
+ stop_map=stop_translations(c);trips=[];permitted=[];cancelled_in_window=False
+ card=bookings[0][0]['card']
+ for booking,legs in bookings:
+  for leg in legs:
+   item,start,end=scanner_leg(leg,stop_map)
+   in_window=start<=scanned<=end
+   if leg.get('cancelled') or booking['cancelled_at']:
+    if in_window:cancelled_in_window=True
+    continue
+   item['booking_code']=booking['code']
+   trips.append(item)
+   if in_window:permitted.append((item,booking,start,end))
+ if not permitted:return {'allowed':False,'reason':'cancelled' if cancelled_in_window else 'outside_window','card':card,'legs':trips,'checked_at':scanned.isoformat()}
+ if len(permitted)>1 or cancelled_in_window:
+  return {'allowed':False,'reason':'trip_qr_required','card':card}
+ selected,booking,starts_at,ends_at=permitted[0]
+ if claim is not None and (booking['card']!=claim['card'] or any(selected[k]!=claim[k] for k in ('id','booking_code','route_id','direction','date','departure'))):
+  return {'allowed':False,'reason':'invalid_offline_grant'}
+ if claim is None and not starts_at<=received<=ends_at:
+  return {'allowed':False,'reason':'outside_window','card':card,'legs':[selected],'checked_at':received.isoformat()}
+ # A client-supplied identifier may confirm a unique result. Only signed QR
+ # credentials can narrow the candidate set to a particular booked leg.
+ if (v.leg_id is not None and v.leg_id!=selected['id']) or (v.booking_code is not None and v.booking_code!=booking['code']):
+  return {'allowed':False,'reason':'trip_qr_required','card':card}
+ result={'allowed':True,'card':card,'legs':[selected],'checked_at':scanned.isoformat(),
+         'remaining_ms':max(0,int((ends_at-received).total_seconds()*1000))}
  if not v.record:return result
+ existing=c.execute('SELECT boarded_at FROM boardings WHERE leg_id=?',(selected['id'],)).fetchone()
+ if existing:return {**result,'allowed':False,'reason':'already_boarded','boarded_at':existing['boarded_at']}
+ login=driver['login']
+ if queued:
+  # Analytics maps the login to a vehicle. Recover the server-side login at
+  # scan time even when a rename revoked the original session before delivery.
+  change=c.execute('''SELECT previous_login FROM driver_login_changes WHERE driver_id=? AND changed_at>?
+                      ORDER BY changed_at,rowid LIMIT 1''',(driver['id'],scanned.isoformat())).fetchone()
+  if change:login=change['previous_login']
+ c.execute('INSERT INTO boardings(leg_id,booking_id,card,boarded_at,source,driver_id,driver_login) VALUES(?,?,?,?,?,?,?)',
+           (selected['id'],booking['id'],card,scanned.isoformat(),'manual' if v.source=='manual' else 'qr',driver['id'],login))
+ return result
+
+def queued_boarding(c,v,request,driver,received):
+ if not v.record or v.scanned_at.utcoffset() is None:
+  raise HTTPException(422,'Incomplete scanner event')
+ if v.driver_id!=driver['id']:raise HTTPException(403,{'code':'DRIVER_MISMATCH'})
+ if v.source not in ('qr','manual'):raise HTTPException(422,'Invalid boarding source')
+ if v.card is not None:
+  if v.source!='manual' or v.token:raise HTTPException(422,'Invalid manual scan')
+
+ try:scanned=v.scanned_at.astimezone(TZ)
+ except (ValueError,OverflowError):raise HTTPException(422,'Invalid scanner timestamp')
+ key=str(v.event_id)
+ # Every part of the original submission is immutable, including trip assertions.
+ fields=[v.source,v.token,v.card,scanned.isoformat(),v.leg_id,v.booking_code]
+ if v.offline_grant is not None:fields.append(v.offline_grant)
+ digest=hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+ receipt=c.execute('SELECT * FROM scanner_receipts WHERE event_id=?',(key,)).fetchone()
+ if receipt:
+  if receipt['driver_id']!=driver['id'] or receipt['request_hash']!=digest:raise HTTPException(409,{'code':'EVENT_CONFLICT'})
+  return json.loads(receipt['result'])
+ # An uncertain retry may only read the outcome or close this event. Sealing
+ # the ID also prevents a delayed original request from recording it later.
+ if v.reconcile_only:
+  result={'allowed':False,'reason':'rescan_required'}
+ elif v.offline_grant is not None:
+  claim,reason=offline_claim(v,driver,scanned,received)
+  result={'allowed':False,'reason':reason} if reason else boarding_result(c,v,request,driver,scanned,received,claim)
+ elif not received-SCANNER_CLOCK_TOLERANCE<=scanned<=received+SCANNER_CLOCK_TOLERANCE:
+  result={'allowed':False,'reason':'invalid_scan_time'}
+ else:
+  result=boarding_result(c,v,request,driver,scanned,received)
+ result['event_id']=key
+ c.execute('''INSERT INTO scanner_receipts(event_id,driver_id,request_hash,result,received_at)
+              VALUES(?,?,?,?,?)''',(key,driver['id'],digest,json.dumps(result,ensure_ascii=False),received.isoformat()))
+ return result
+
+@app.post(BASE+'/api/scanner/boardings')
+def scanner_boarding(v:ScannerEvent,request:Request):
  with db() as c:
+  # Check session, resolve the original booking, deduplicate, and insert both
+  # the boarding and its receipt in one SQLite transaction.
   c.execute('BEGIN IMMEDIATE')
   driver=require_driver(c,request)
-  existing=c.execute('SELECT boarded_at FROM boardings WHERE leg_id=?',(selected['id'],)).fetchone()
-  if existing:
-   c.commit();return {**result,'allowed':False,'reason':'already_boarded','boarded_at':existing['boarded_at']}
-  if not c.execute('SELECT 1 FROM legs WHERE id=? AND booking_id=(SELECT id FROM bookings WHERE code=?)',(selected['id'],booking['code'])).fetchone():
-   c.rollback();return {'allowed':False,'reason':'cancelled','card':booking['card']}
-  c.execute('INSERT INTO boardings(leg_id,booking_id,card,boarded_at,source,driver_id,driver_login) SELECT id,booking_id,card,?,?,?,? FROM legs WHERE id=?',(current.isoformat(),'manual' if v.source=='manual' else 'qr',driver['id'],driver['login'],selected['id']))
+  result=queued_boarding(c,v,request,driver,now())
   c.commit()
- return result
+  return result
+
+@app.post(BASE+'/api/scanner/verify')
+def scanner_verify(v:Verify,request:Request):
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE' if v.record else 'BEGIN')
+  driver=require_driver(c,request) if v.record else None
+  received=now()
+  result=boarding_result(c,v,request,driver,received,received)
+  c.commit()
+  return result
 @app.get(BASE+'/scanner',include_in_schema=False)
 def scanner_slash():return RedirectResponse(BASE+'/scanner/')
 @app.get(BASE+'/scanner/',response_class=HTMLResponse)
@@ -991,7 +1288,7 @@ def scanner_library():
  return Response((Path(__file__).resolve().parent/'static'/'vendor'/'jsQR.js').read_bytes(),media_type='text/javascript')
 @app.get(BASE+'/scanner/sw.js')
 def scanner_worker():
- return Response("self.addEventListener('install',e=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));self.addEventListener('fetch',e=>e.respondWith(fetch(e.request)));",media_type='text/javascript')
+ return Response((Path(__file__).resolve().parent/'static'/'scanner-sw.js').read_bytes(),media_type='text/javascript')
 CANCEL_DIALOG='''<dialog id="bookingCancelDialog" aria-labelledby="bookingCancelQuestion" class="box" style="margin:auto;width:min(320px,calc(100% - 32px));color:inherit">
  <form method="dialog">
   <p id="bookingCancelQuestion" style="margin:0 0 16px;font-weight:700">Вы уверены?</p>
@@ -1023,7 +1320,7 @@ function translateCheck(){let x=checkText();if(!x)return;document.documentElemen
  set('checkOk',x.ok);set('checkDirection',checkLegCount>1?x.both:x.one);set('checkCardLabel',x.card);set('checkCodeLabel',x.code);set('checkFortuneLabel',x.fortune);set('checkFortuneText',checkFortunes[checkLang]||checkFortunes.ru);set('fileLangLabel',x.fileLang);set('cancelOpen',x.cancel);document.querySelectorAll('.check-cancel-one').forEach(e=>e.textContent=x.cancelOne||'Отменить рейс');
  document.querySelectorAll('.check-seat-label').forEach(e=>e.textContent=x.seat);let status=window.BusPassengerL10n?.ticket?.[checkLang];if(status){document.querySelectorAll('.check-cancelled-leg').forEach(e=>e.textContent=status.cancelledLeg);document.querySelectorAll('.check-boarded-leg').forEach(e=>e.textContent=status.boardedLeg)}}
 function setCheckLang(next){if(!window.BusPassengerL10n?.check?.[next])return;checkLang=next;try{localStorage.setItem('bus-lang',checkLang)}catch(e){}translateCheck()}
-function downloadCheck(fmt){location.href='/bus/check/'+encodeURIComponent(checkCode)+'/'+encodeURIComponent(checkSignature)+'/download/'+fmt+'?lang='+encodeURIComponent(document.getElementById('fileLang').value)}
+function downloadCheck(fmt,legId){const params=new URLSearchParams({lang:document.getElementById('fileLang').value});if(legId)params.set('leg_id',legId);location.href=/*CHECK_PATH*/+'/download/'+fmt+'?'+params}
 const checkCancelButtons=[cancelOpen,...document.querySelectorAll('.check-cancel-one')];
 let checkCancelToken='', checkCancelBusy=false;
 async function enableCheckCancel(){
@@ -1083,7 +1380,7 @@ HTML='''<!doctype html><html><head>'''+STYLE+'''<title>Автобус / Otobüs<
 const B='/bus'; let lang=localStorage.getItem('bus-lang')||'ru', chosen=null, trips=[],tripTimer=null,tripsRequest=0,stopMap={'Камп':'Kamp','Магазин':'Mağaza'};let bookingHours=48;const t={ru:{title:'Бронирование автобуса',date:'Дата поездки',dir:'Вариант поездки',direct:'Только туда',backward:'Только обратно',choose:'Выберите удобное время отправления',select:'Выбрать',free:'свободно из',none:'Мест нет',past:'Рейс отправился',book:'Запись на рейс',round:'В обе стороны',returnDate:'Дата обратного рейса',returnTrip:'Обратный рейс',card:'Номер пропуска',submit:'ЗАПИСАТЬСЯ',empty:'На эту дату активных рейсов нет',chooseReturn:'Выберите обратный рейс',loading:'Подождите…',findTitle:'Моя бронь',findButton:'Посмотреть бронь',findNone:'Действующая бронь не найдена.',findMultiple:'Найдено несколько броней — выберите нужную:',duplicate:'У вас уже есть предстоящий рейс. После поездки или отмены оставшегося направления можно записаться снова.',findExisting:'Посмотреть бронь и отменить',horizon:'Бронирование на ближайшие {hours} ч',horizonError:'Записаться можно только на ближайшие {hours} ч.'},tr:{title:'Otobüs rezervasyonu',date:'Yolculuk tarihi',dir:'Yolculuk seçeneği',direct:'Sadece gidiş',backward:'Sadece dönüş',choose:'Uygun kalkış saatini seçin',select:'Seç',free:'boş / toplam',none:'Yer yok',past:'Sefer kalktı',book:'Sefer kaydı',round:'Gidiş - dönüş',returnDate:'Dönüş tarihi',returnTrip:'Dönüş seferi',card:'Kart numarası',submit:'KAYIT OL',empty:'Bu tarihte aktif sefer yok',chooseReturn:'Dönüş seferini seçin',loading:'Lütfen bekleyin…',findTitle:'Rezervasyonum',findButton:'Rezervasyonu görüntüle',findNone:'Aktif rezervasyon bulunamadı.',findMultiple:'Birden fazla rezervasyon bulundu; lütfen seçin:',duplicate:'Yaklaşan seferiniz var. Yolculuktan veya kalan seferi iptal ettikten sonra tekrar rezervasyon yapabilirsiniz.',findExisting:'Rezervasyonu görüntüle ve iptal et',horizon:'Önümüzdeki {hours} saat için rezervasyon',horizonError:'Yalnızca önümüzdeki {hours} saat için rezervasyon yapılabilir.'}};Object.assign(t,window.BusPassengerL10n?.home||{});if(!t[lang])lang='ru';function esc(x){return String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}function renderHorizonHint(){horizonHint.textContent=t[lang].horizon.replace('{hours}',bookingHours)}function translate(){document.documentElement.lang=lang;document.querySelectorAll('[data-i]').forEach(e=>e.textContent=t[lang][e.dataset.i]);languageSelect.value=lang;renderHorizonHint()}function setLang(next){if(!t[next])return;lang=next;localStorage.setItem('bus-lang',lang);translate();updateDirectionLabels(trips);render();if(document.getElementById('round').checked)loadReverse()};function localdate(){let d=new Date(Date.now()+3*3600000);return d.toISOString().slice(0,10)};day.value=localdate();returnDay.value=day.value;day.onchange=()=>{chosen=null;booking.style.display='none';returnDay.value=day.value;load()};returnDay.onchange=loadReverse;function directionChanged(){chosen=null;round.checked=dir.value==='both';booking.style.display='none';returnWrap.style.display=round.checked?'block':'none';trips=[];render();load()}
 function point(x){return lang==='tr'?(stopMap[x]||x):x}async function loadStopNames(){try{let r=await fetch(B+'/api/stops');let data=await r.json();for(let item of data)stopMap[item.name_ru]=item.name_tr;updateDirectionLabels(trips);render()}catch(e){}}function updateDirectionLabels(items){if(!Array.isArray(items)||!items.length)return;let first=items[0],origin=dir.value==='reverse'?first.destination:first.origin,destination=dir.value==='reverse'?first.origin:first.destination;if(!items.every(x=>(dir.value==='reverse'?x.destination:x.origin)===origin&&(dir.value==='reverse'?x.origin:x.destination)===destination))return;dir.options[0].textContent=point(origin)+' → '+point(destination);dir.options[1].textContent=point(destination)+' → '+point(origin)}function scheduleTripRefresh(items){if(tripTimer!==null)clearTimeout(tripTimer);let delays=items.map(x=>x.refresh_in_ms).filter(x=>Number.isFinite(x)&&x>0);tripTimer=setTimeout(()=>{tripTimer=null;if(!document.hidden)load()},Math.min(delays.length?Math.min(...delays):300000,300000))}async function refreshBookingWindow(){try{let r=await fetch(B+'/api/booking-window');if(!r.ok)return;let v=await r.json();if(!Number.isInteger(v.hours)||!/^\d{4}-\d\d-\d\d/.test(v.now)||!/^\d{4}-\d\d-\d\d/.test(v.cutoff))return;bookingHours=v.hours;let today=v.now.slice(0,10),limit=v.cutoff.slice(0,10);day.min=today;day.max=limit;returnDay.min=today;returnDay.max=limit;if(day.value<today||day.value>limit){day.value=today;chosen=null;booking.style.display='none'}if(returnDay.value<today||returnDay.value>limit)returnDay.value=day.value;renderHorizonHint()}catch(e){}}async function load(){let request=++tripsRequest;await refreshBookingWindow();let selectedDate=day.value,direction=dir.value==='reverse'?'reverse':'forward';try{let r=await fetch(B+'/api/trips?date='+selectedDate+'&direction='+direction);let data=await r.json();if(request!==tripsRequest||selectedDate!==day.value||direction!==(dir.value==='reverse'?'reverse':'forward'))return;trips=data;updateDirectionLabels(trips);render();scheduleTripRefresh(trips)}catch(e){if(request===tripsRequest){trips=[];render();scheduleTripRefresh([])}}}function render(){let h=trips.map(x=>`<div class="card route"><div><div class="big">${esc(x.time.slice(0,5))} <span class="muted">${esc(x.name)}</span></div><div>${esc(point(x.origin))} → ${esc(point(x.destination))}</div><div class="muted">${x.past?t[lang].past:x.free>0?x.free+' '+t[lang].free+' '+x.capacity:t[lang].none}</div></div><button ${x.past||!x.free?'disabled':''} onclick="choose(${x.id})">${t[lang].select}</button></div>`).join('');document.getElementById('trips').innerHTML=h||'<p class="muted">'+t[lang].empty+'</p>'}function choose(id){chosen=trips.find(x=>x.id===id);selected.textContent=point(chosen.origin)+' → '+point(chosen.destination)+' · '+chosen.time.slice(0,5)+' · '+chosen.name;booking.style.display='block';booking.scrollIntoView({behavior:'smooth'});if(round.checked)loadReverse()}function roundChanged(){returnWrap.style.display=round.checked?'block':'none';if(round.checked)loadReverse()}async function loadReverse(){if(!returnDay.value)return;let r=await fetch(B+'/api/trips?date='+returnDay.value+'&direction='+(dir.value==='reverse'?'forward':'reverse'));let data=await r.json();reverse.innerHTML='<option value="">'+t[lang].chooseReturn+'</option>'+data.filter(x=>!x.past&&x.free>0&&(!chosen||(x.origin===chosen.destination&&x.destination===chosen.origin))).map(x=>`<option value="${x.id}">${esc(x.time.slice(0,5))} · ${esc(x.name)} · ${esc(point(x.origin))} → ${esc(point(x.destination))} · ${x.free}/${x.capacity}</option>`).join('')}
 async function findBooking(){lookupResult.innerHTML='';let value=lookupCard.value.trim();try{let r=await fetch(B+'/api/find-booking',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({card:value})});let x=await r.json();if(!r.ok)throw Error(typeof x.detail==='string'?x.detail:'Error');if(!x.items.length){lookupResult.innerHTML='<p class="alert">'+t[lang].findNone+'</p>';return}if(x.items.length===1){location.href=x.items[0].url;return}lookupResult.innerHTML='<p>'+t[lang].findMultiple+'</p>'+x.items.map(a=>'<p><a href="'+esc(a.url)+'">'+esc(a.legs.map(l=>l.date+' '+l.departure+' · '+point(l.origin)+' → '+point(l.destination)).join(' / '))+'</a></p>').join('')}catch(e){lookupResult.innerHTML='<p class="alert">'+esc(e.message)+'</p>'}}function viewExisting(){lookupCard.value=card.value;findBooking()}async function book(){err.innerHTML='';let problem=!day.value?t[lang].date:!chosen?t[lang].choose:round.checked&&!reverse.value?t[lang].chooseReturn:'';if(problem){err.innerHTML='<div class="alert">'+esc(problem)+'</div>';return}submit.disabled=true;try{let r=await fetch(B+'/api/book',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({card:card.value,date:day.value,forward:chosen.id,reverse:round.checked?Number(reverse.value):null,reverse_date:round.checked?returnDay.value:null,lang,direction:dir.value==='reverse'?'reverse':'forward'})});let x=await r.json();if(!r.ok){if(x.detail&&x.detail.code==='OUTSIDE_BOOKING_WINDOW'){err.innerHTML='<div class="alert">'+t[lang].horizonError.replace('{hours}',x.detail.hours||bookingHours)+'</div>';return}if(x.detail&&x.detail.code==='ACTIVE_BOOKING_EXISTS'){err.innerHTML='<div class="alert">'+t[lang].duplicate+'<br><button class="secondary" style="margin-top:10px" onclick="viewExisting()">'+t[lang].findExisting+'</button></div>';return}throw Error((window.BusPassengerL10n?.errors?.[lang]||{})[x.detail?.code]||x.detail?.message||(typeof x.detail==='string'?x.detail:(lang==='tr'?'Rezervasyon yapılamadı':'Не удалось забронировать')))}try{let token=x.url.match(/\\/ticket\\/([A-Za-z0-9_-]{20,100})$/);if(token)localStorage.setItem('bus-ticket:'+card.value.trim(),token[1])}catch(e){}location.href=x.url+(x.url.includes('?')?'&':'?')+'completed=1'}catch(e){err.innerHTML='<div class="alert">'+esc(e.message)+'</div>';load()}finally{submit.disabled=false}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()});translate();loadStopNames();load();</script></body></html>'''
-TICKET='''<!doctype html><html><head>'''+STYLE+'''<title>Бронь / Rezervasyon</title></head><body><header><span class="brand"><img src="/bus/logo.png" alt="TSM ENERJİ"><span class="brand-label">🚌 BUS</span></span><select id="languageSelect" class="headbutton language-select" aria-label="Language / Язык" onchange="setTicketLang(this.value)"><option value="tr">🇹🇷 Türkçe</option><option value="ru">🇷🇺 Русский</option><option value="ky">🇰🇬 Кыргызча</option><option value="uz">🇺🇿 O‘zbekcha</option><option value="tg">🇹🇯 Тоҷикӣ</option><option value="kk">🇰🇿 Қазақша</option><option value="tk">🇹🇲 Türkmençe</option><option value="en">🇬🇧 English</option><option value="zh">🇨🇳 简体中文</option></select></header><main><div class="box"><div class="success" id="ok"></div><div class="direction" id="direction"></div><div id="legs"></div><hr><p><b id="cardLabel"></b> <span id="cardVal"></span></p><p><b id="codeLabel"></b> <span id="codeVal"></span></p><div class="fortune"><b id="fortuneLabel"></b><br><span id="fortuneText"></span></div><div id="qrTools"><img class="qr" id="qr" alt="QR"><div class="row"><button onclick="dl('pdf')">↓ PDF</button><button onclick="dl('jpg')">↓ JPG</button></div></div><button class="secondary" style="width:100%;margin-top:10px" onclick="copy()" id="copy"></button><button id="cancelTicketButton" style="width:100%;margin-top:10px;background:#a72828" onclick="cancelTicket()"></button><div id="cancelError"></div><p class="muted small" id="cancelNote"></p><p class="muted small" id="expiry"></p><div id="autoReturn" class="muted" style="display:none;text-align:center;padding:12px;background:#eef5fc;border-radius:9px"><span id="autoReturnText"></span> <b id="autoReturnSeconds">15</b> <span id="autoReturnUnit"></span><br><a href="/bus/" id="returnNow"></a></div></div></main>'''+CANCEL_DIALOG+'''<script src="/bus/passenger-i18n.js?v=20261119-cancel"></script><script>'''+CANCEL_CONFIRM_SCRIPT+'''
+TICKET='''<!doctype html><html><head>'''+STYLE+'''<title>Бронь / Rezervasyon</title></head><body><header><span class="brand"><img src="/bus/logo.png" alt="TSM ENERJİ"><span class="brand-label">🚌 BUS</span></span><select id="languageSelect" class="headbutton language-select" aria-label="Language / Язык" onchange="setTicketLang(this.value)"><option value="tr">🇹🇷 Türkçe</option><option value="ru">🇷🇺 Русский</option><option value="ky">🇰🇬 Кыргызча</option><option value="uz">🇺🇿 O‘zbekcha</option><option value="tg">🇹🇯 Тоҷикӣ</option><option value="kk">🇰🇿 Қазақша</option><option value="tk">🇹🇲 Türkmençe</option><option value="en">🇬🇧 English</option><option value="zh">🇨🇳 简体中文</option></select></header><main><div class="box"><div class="success" id="ok"></div><div class="direction" id="direction"></div><div id="legs"></div><hr><p><b id="cardLabel"></b> <span id="cardVal"></span></p><p><b id="codeLabel"></b> <span id="codeVal"></span></p><div class="fortune"><b id="fortuneLabel"></b><br><span id="fortuneText"></span></div><div id="qrTools"><div class="row"><button onclick="dl('pdf')">↓ PDF</button><button onclick="dl('jpg')">↓ JPG</button></div></div><button class="secondary" style="width:100%;margin-top:10px" onclick="copy()" id="copy"></button><button id="cancelTicketButton" style="width:100%;margin-top:10px;background:#a72828" onclick="cancelTicket()"></button><div id="cancelError"></div><p class="muted small" id="cancelNote"></p><p class="muted small" id="expiry"></p><div id="autoReturn" class="muted" style="display:none;text-align:center;padding:12px;background:#eef5fc;border-radius:9px"><span id="autoReturnText"></span> <b id="autoReturnSeconds">15</b> <span id="autoReturnUnit"></span><br><a href="/bus/" id="returnNow"></a></div></div></main>'''+CANCEL_DIALOG+'''<script src="/bus/passenger-i18n.js?v=20261119-cancel"></script><script>'''+CANCEL_CONFIRM_SCRIPT+'''
 let data=/*DATA*/,L=data.lang;
 try{
  L=localStorage.getItem('bus-lang')||L;
@@ -1094,7 +1391,7 @@ try{
  else active[data.code]={token:data.token,expires:data.expires};
  localStorage.setItem(key,JSON.stringify(active));
 }catch(e){}
-let d={ru:{ok:'✓ ПОСАДКА РАЗРЕШЕНА',one:'→ В ОДНУ СТОРОНУ',both:'⇄ В ОБЕ СТОРОНЫ',card:'Пропуск:',code:'Бронь:',seat:'Запись',fortune:'Ваше пожелание',copy:'Скопировать ссылку',exp:'Ссылка действует 30 минут после последнего отправления.',cancel:'Отменить бронь',cancelled:'БРОНЬ ОТМЕНЕНА',expired:'СРОК ДЕЙСТВИЯ ССЫЛКИ ИСТЁК',cancelConfirm:'Отменить все рейсы, которые ещё не отправились? Уже начавшиеся рейсы сохранятся в истории.',started:'Все рейсы уже отправились.',cancelledLeg:'Рейс отменён',cancelOne:'Отменить этот рейс',cancelOneConfirm:'Отменить только этот рейс?',boardedLeg:'Посадка отмечена',returnText:'На страницу бронирования через',returnUnit:'сек.',returnNow:'Вернуться сейчас'},tr:{ok:'✓ BİNİŞ ONAYLANDI',one:'→ TEK YÖN',both:'⇄ GİDİŞ - DÖNÜŞ',card:'Kart:',code:'Rezervasyon:',seat:'Kayıt',fortune:'Dileğiniz',copy:'Bağlantıyı kopyala',exp:'Bağlantı son kalkıştan sonra 30 dakika geçerlidir.',cancel:'Rezervasyonu iptal et',cancelled:'REZERVASYON İPTAL EDİLDİ',expired:'BAĞLANTI SÜRESİ DOLDU',cancelConfirm:'Henüz kalkmamış tüm seferler iptal edilsin mi? Başlayan seferler geçmişte korunur.',started:'Tüm seferler hareket etti.',cancelledLeg:'Sefer iptal edildi',cancelOne:'Bu seferi iptal et',cancelOneConfirm:'Yalnızca bu sefer iptal edilsin mi?',boardedLeg:'Biniş kaydedildi',returnText:'Rezervasyon sayfasına dönüş:',returnUnit:'sn.',returnNow:'Şimdi dön'}};Object.assign(d,window.BusPassengerL10n?.ticket||{});if(!d[L])L='ru';let returnTimer=null,returnDeadline=0;function startAutoReturn(){if(returnTimer!==null)clearInterval(returnTimer);returnDeadline=Date.now()+15000;autoReturn.style.display='block';function tick(){let left=Math.max(0,Math.ceil((returnDeadline-Date.now())/1000));autoReturnSeconds.textContent=left;if(!left){clearInterval(returnTimer);location.replace('/bus/')}}tick();returnTimer=setInterval(tick,250)}function e(v){return String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}function point(v){return L==='tr'?(data.stop_translations?.[v]||v):v}function render(){let x=d[L],invalid=data.cancelled||data.expired;document.documentElement.lang=L;languageSelect.value=L;ok.textContent=data.expired?x.expired:data.cancelled?x.cancelled:x.ok;ok.classList.toggle('cancelled-banner',!!invalid);qrTools.style.display=invalid?'none':'block';document.getElementById('copy').style.display=data.expired?'none':'block';cancelTicketButton.style.display=!invalid&&data.can_cancel?'block':'none';cancelTicketButton.textContent=x.cancel;cancelNote.textContent=!invalid&&!data.can_cancel?x.started:'';direction.textContent=data.legs.length>1?x.both:x.one;cardLabel.textContent=x.card;cardVal.textContent=data.card;codeLabel.textContent=x.code;codeVal.textContent=data.code;fortuneLabel.textContent=x.fortune;fortuneText.textContent=L==='tr'?data.fortune_tr:L==='kk'?(data.fortune_kk||data.fortune):L==='tk'?(data.fortune_tk||data.fortune):L==='zh'?(data.fortune_zh||data.fortune):data.fortune;document.getElementById('copy').textContent=x.copy;expiry.textContent=x.exp;autoReturnText.textContent=x.returnText;autoReturnUnit.textContent=x.returnUnit;returnNow.textContent=x.returnNow;legs.innerHTML=data.legs.map(a=>`<div class="card"><b>${e(point(a.origin))} → ${e(point(a.destination))}</b><br>${e(a.date)} · <strong>${e(a.departure.slice(0,5))}</strong><br><span class="muted">${e(a.route_name)}<br>${x.seat}: ${a.sequence} / ${a.capacity}</span>${a.cancelled?'<p class="alert">'+x.cancelledLeg+'</p>':''}${a.boarded_at?'<p class="muted">'+x.boardedLeg+'</p>':''}${!a.cancelled&&!a.boarded_at&&new Date(a.date+'T'+a.departure+'+03:00')>new Date()?'<button class="secondary" onclick="cancelLeg('+a.id+')">'+x.cancelOne+'</button>':''}${a.comment?'<p>'+e(a.comment)+'</p>':''}</div>`).join('')}
+let d={ru:{ok:'✓ ПОСАДКА РАЗРЕШЕНА',one:'→ В ОДНУ СТОРОНУ',both:'⇄ В ОБЕ СТОРОНЫ',card:'Пропуск:',code:'Бронь:',seat:'Запись',fortune:'Ваше пожелание',copy:'Скопировать ссылку',exp:'Ссылка действует 30 минут после последнего отправления.',cancel:'Отменить бронь',cancelled:'БРОНЬ ОТМЕНЕНА',expired:'СРОК ДЕЙСТВИЯ ССЫЛКИ ИСТЁК',cancelConfirm:'Отменить все рейсы, которые ещё не отправились? Уже начавшиеся рейсы сохранятся в истории.',started:'Все рейсы уже отправились.',cancelledLeg:'Рейс отменён',cancelOne:'Отменить этот рейс',cancelOneConfirm:'Отменить только этот рейс?',boardedLeg:'Посадка отмечена',returnText:'На страницу бронирования через',returnUnit:'сек.',returnNow:'Вернуться сейчас'},tr:{ok:'✓ BİNİŞ ONAYLANDI',one:'→ TEK YÖN',both:'⇄ GİDİŞ - DÖNÜŞ',card:'Kart:',code:'Rezervasyon:',seat:'Kayıt',fortune:'Dileğiniz',copy:'Bağlantıyı kopyala',exp:'Bağlantı son kalkıştan sonra 30 dakika geçerlidir.',cancel:'Rezervasyonu iptal et',cancelled:'REZERVASYON İPTAL EDİLDİ',expired:'BAĞLANTI SÜRESİ DOLDU',cancelConfirm:'Henüz kalkmamış tüm seferler iptal edilsin mi? Başlayan seferler geçmişte korunur.',started:'Tüm seferler hareket etti.',cancelledLeg:'Sefer iptal edildi',cancelOne:'Bu seferi iptal et',cancelOneConfirm:'Yalnızca bu sefer iptal edilsin mi?',boardedLeg:'Biniş kaydedildi',returnText:'Rezervasyon sayfasına dönüş:',returnUnit:'sn.',returnNow:'Şimdi dön'}};Object.assign(d,window.BusPassengerL10n?.ticket||{});if(!d[L])L='ru';let returnTimer=null,returnDeadline=0;function startAutoReturn(){if(returnTimer!==null)clearInterval(returnTimer);returnDeadline=Date.now()+15000;autoReturn.style.display='block';function tick(){let left=Math.max(0,Math.ceil((returnDeadline-Date.now())/1000));autoReturnSeconds.textContent=left;if(!left){clearInterval(returnTimer);location.replace('/bus/')}}tick();returnTimer=setInterval(tick,250)}function e(v){return String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}function point(v){return L==='tr'?(data.stop_translations?.[v]||v):v}function render(){let x=d[L],invalid=data.cancelled||data.expired;document.documentElement.lang=L;languageSelect.value=L;ok.textContent=data.expired?x.expired:data.cancelled?x.cancelled:x.ok;ok.classList.toggle('cancelled-banner',!!invalid);qrTools.style.display=invalid?'none':'block';document.getElementById('copy').style.display=data.expired?'none':'block';cancelTicketButton.style.display=!invalid&&data.can_cancel?'block':'none';cancelTicketButton.textContent=x.cancel;cancelNote.textContent=!invalid&&!data.can_cancel?x.started:'';direction.textContent=data.legs.length>1?x.both:x.one;cardLabel.textContent=x.card;cardVal.textContent=data.card;codeLabel.textContent=x.code;codeVal.textContent=data.code;fortuneLabel.textContent=x.fortune;fortuneText.textContent=L==='tr'?data.fortune_tr:L==='kk'?(data.fortune_kk||data.fortune):L==='tk'?(data.fortune_tk||data.fortune):L==='zh'?(data.fortune_zh||data.fortune):data.fortune;document.getElementById('copy').textContent=x.copy;expiry.textContent=x.exp;autoReturnText.textContent=x.returnText;autoReturnUnit.textContent=x.returnUnit;returnNow.textContent=x.returnNow;legs.innerHTML=data.legs.map(a=>`<div class="card"><b>${e(point(a.origin))} → ${e(point(a.destination))}</b><br>${e(a.date)} · <strong>${e(a.departure.slice(0,5))}</strong><br><span class="muted">${e(a.route_name)}<br>${x.seat}: ${a.sequence} / ${a.capacity}</span>${a.cancelled?'<p class="alert">'+x.cancelledLeg+'</p>':''}${a.boarded_at?'<p class="muted">'+x.boardedLeg+'</p>':''}${!a.cancelled&&!a.boarded_at&&new Date(a.date+'T'+a.departure+'+03:00')>new Date()?'<button class="secondary" onclick="cancelLeg('+a.id+')">'+x.cancelOne+'</button>':''}${a.comment?'<p>'+e(a.comment)+'</p>':''}${!invalid&&!a.cancelled?`<img class="qr" data-leg-id="${a.id}" src="/bus/ticket/${encodeURIComponent(data.token)}/qr?leg_id=${a.id}" alt="QR">`:''}${!invalid&&!a.cancelled&&data.legs.length>1?`<div class="row"><button class="secondary" onclick="dl('pdf',${a.id})">↓ PDF</button><button class="secondary" onclick="dl('jpg',${a.id})">↓ JPG</button></div>`:''}</div>`).join('')}
 let ticketCancelBusy=false;
 function cancelTicket(){return cancelLeg(null)}
 async function cancelLeg(id){
@@ -1123,7 +1420,7 @@ async function cancelLeg(id){
   cancelTicketButton.disabled=false;
  }
 }
-function setTicketLang(next){if(!d[next])return;L=next;try{localStorage.setItem('bus-lang',L)}catch(e){}render()}function dl(f){location.href='/bus/ticket/'+data.token+'/download/'+f+'?lang='+L}async function copy(){try{await navigator.clipboard.writeText(location.href)}catch(e){prompt('URL',location.href)}}async function refreshComments(){try{let r=await fetch('/bus/api/ticket/'+data.token+'/comments');if(r.status===404){data.expired=true;data.can_cancel=false;render();return}if(!r.ok)return;let v=await r.json();let newlyCancelled=!data.cancelled&&v.cancelled;let changed=data.cancelled!==v.cancelled||data.can_cancel!==v.can_cancel;data.cancelled=v.cancelled;if(newlyCancelled)startAutoReturn();data.can_cancel=v.can_cancel;for(let item of v.comments){let leg=data.legs.find(x=>x.id===item.id);if(leg&&(leg.comment!==item.comment||!!leg.cancelled!==!!item.cancelled||leg.boarded_at!==item.boarded_at)){leg.comment=item.comment;leg.cancelled=item.cancelled;leg.boarded_at=item.boarded_at;changed=true}}if(changed)render()}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshComments()});setInterval(refreshComments,10000);if(!data.cancelled)qr.src='/bus/ticket/'+data.token+'/qr';render();let params=new URLSearchParams(location.search),completed=params.get('completed')==='1';if(completed){params.delete('completed');history.replaceState(null,'',location.pathname+(params.toString()?'?'+params.toString():'')+location.hash)}if(data.cancelled||completed)startAutoReturn();</script></body></html>'''
+function setTicketLang(next){if(!d[next])return;L=next;try{localStorage.setItem('bus-lang',L)}catch(e){}render()}function dl(f,legId){const params=new URLSearchParams({lang:L});if(legId)params.set('leg_id',legId);location.href='/bus/ticket/'+data.token+'/download/'+f+'?'+params}async function copy(){try{await navigator.clipboard.writeText(location.href)}catch(e){prompt('URL',location.href)}}async function refreshComments(){try{let r=await fetch('/bus/api/ticket/'+data.token+'/comments');if(r.status===404){data.expired=true;data.can_cancel=false;render();return}if(!r.ok)return;let v=await r.json();let newlyCancelled=!data.cancelled&&v.cancelled;let changed=data.cancelled!==v.cancelled||data.can_cancel!==v.can_cancel;data.cancelled=v.cancelled;if(newlyCancelled)startAutoReturn();data.can_cancel=v.can_cancel;for(let item of v.comments){let leg=data.legs.find(x=>x.id===item.id);if(leg&&(leg.comment!==item.comment||!!leg.cancelled!==!!item.cancelled||leg.boarded_at!==item.boarded_at)){leg.comment=item.comment;leg.cancelled=item.cancelled;leg.boarded_at=item.boarded_at;changed=true}}if(changed)render()}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshComments()});setInterval(refreshComments,10000);render();let params=new URLSearchParams(location.search),completed=params.get('completed')==='1';if(completed){params.delete('completed');history.replaceState(null,'',location.pathname+(params.toString()?'?'+params.toString():'')+location.hash)}if(data.cancelled||completed)startAutoReturn();</script></body></html>'''
 ADMIN='''<!doctype html><html><head>'''+STYLE+'''<title>Админ / Yönetim</title></head><body><header><span class="brand"><img src="/bus/logo.png" alt="TSM ENERJİ"><span class="brand-label">🚌 BUS · ADMIN</span></span><button class="headbutton" onclick="lang=lang==='ru'?'tr':'ru';renderLanguage()">RU / TR</button></header><style>main.admin-main{max-width:1100px;padding:12px 12px 40px}.admin-main h1{font-size:21px;margin:3px 0 10px}.admin-main h2{font-size:16px;margin:0 0 8px}.admin-main .box{padding:10px;margin:7px 0}.admin-main label{font-size:12px;margin:5px 0 3px}.admin-main input,.admin-main select,.admin-main textarea{min-width:0;padding:7px;font-size:13px}.admin-main button{padding:7px 9px;font-size:13px}.admin-main .row{gap:7px}.admin-tabs{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;margin-bottom:7px}.admin-tabs button{min-width:0;overflow-wrap:anywhere}@media(max-width:650px){.admin-tabs{grid-template-columns:repeat(2,minmax(0,1fr))}}.qr-table{table-layout:fixed;word-break:break-word}.qr-table th:first-child,.qr-table td:first-child{width:34%}.qr-table td{vertical-align:top}.qr-table .status{display:inline-block;margin:4px 0}.qr-table .cancel-booking{background:#fff0ed;color:#a63129;margin-top:4px}.qr-small{max-width:180px;width:100%;display:block}.route-search{margin-bottom:7px}.schedule-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.schedule-columns h3{font-size:13px;margin:1px 0 5px;color:#07549b}.mini-route{background:#f6f9fc;border:1px solid #dce5ee;border-radius:7px;padding:6px;margin:0 0 5px;font-size:12px;overflow-wrap:anywhere}.mini-route.forward-route{background:#edf5ff;border-color:#bbd8f3}.mini-route.reverse-route{background:#edf8f3;border-color:#bce1cf}.mini-route strong{font-size:15px}.mini-route .route-actions{display:flex;gap:4px;margin-top:4px}.mini-route .route-actions button{padding:4px 6px;font-size:11px}.mini-route .delete-route{background:#fff0ed;color:#a63129}.edit-box{background:#edf6ff;border:1px solid #bbd9f0;border-left:4px solid #438dc6}.edit-box.is-editing{background:#e5f1fd;border-color:#72aad5;border-left-color:#07549b}.admin-main .edit-box h2{color:#07549b;margin:0 0 6px}.compact-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 7px}.compact-form>div{min-width:0}.weekday-options{display:flex;flex-wrap:wrap;gap:4px 12px}.admin-main .weekday-options label{display:flex;align-items:center;gap:3px;margin:0}.weekday-options input{width:auto;margin:0}.full{grid-column:1/-1}.admin-main details{margin-top:7px}.admin-main summary{cursor:pointer;color:#07549b;font-weight:600}.admin-main .alert{padding:8px;margin:6px 0}.admin-main hr{border:0;border-top:1px solid #e1e8ef;margin:8px 0}.admin-main .status{font-size:10px}.admin-main .status.inactive{background:#ffe5e2;color:#b32922}.admin-main .small{font-size:12px}</style><main class="admin-main"><h1 data-i="admin"></h1><nav class="admin-tabs"><button id="scheduleTab" onclick="showTab('schedule')" data-i="scheduleTab"></button><button id="whiteTab" class="secondary" onclick="showTab('white')" data-i="whitelist"></button><button id="qrTab" class="secondary" onclick="showTab('qr')" data-i="qrList"></button><button id="stopsTab" class="secondary" onclick="showTab('stops')" data-i="stops"></button><button id="settingsTab" class="secondary" onclick="showTab('settings')" data-i="settingsTab"></button></nav><div id="managePanel"><div class="box"><h2 data-i="schedule"></h2><input id="routeSearch" class="route-search" type="search" data-i-placeholder="findRoute" oninput="renderRoutes()"><div id="routeActionError"></div><div id="routes"></div></div><section class="box edit-box" id="routeForm"><h2 id="formTitle"></h2><div class="compact-form"><div><label data-i="name"></label><input id="name"></div><div><label data-i="direction"></label><select id="route_direction" onchange="syncRouteFromDirection()"><option value="forward" data-i="directRoute"></option><option value="reverse" data-i="reverseRoute"></option></select></div><div><label data-i="origin"></label><select id="origin" onchange="syncRouteFromOrigin()"><option value="" data-i="chooseOrigin"></option><option value="Камп" data-i="camp"></option><option value="Магазин" data-i="shop"></option></select></div><div><label data-i="destination"></label><select id="destination" onchange="syncRouteFromDestination()"><option value="" data-i="chooseOrigin"></option><option value="Камп" data-i="camp"></option><option value="Магазин" data-i="shop"></option></select></div><div><label data-i="departureTime"></label><input type="time" id="departure_time"></div><div><label data-i="serviceDate"></label><input type="date" id="service_date"></div><div class="full"><label data-i="weekdays"></label><div class="weekday-options"><label><input type="checkbox" class="weekday" value="1" checked><span data-i="day0"></span></label><label><input type="checkbox" class="weekday" value="2" checked><span data-i="day1"></span></label><label><input type="checkbox" class="weekday" value="4" checked><span data-i="day2"></span></label><label><input type="checkbox" class="weekday" value="8" checked><span data-i="day3"></span></label><label><input type="checkbox" class="weekday" value="16" checked><span data-i="day4"></span></label><label><input type="checkbox" class="weekday" value="32" checked><span data-i="day5"></span></label><label><input type="checkbox" class="weekday" value="64" checked><span data-i="day6"></span></label></div></div><div><label data-i="capacity"></label><input type="number" id="capacity" value="50" min="1" max="500"></div><div><label><input type="checkbox" id="active" checked><span data-i="active"></span></label></div><div class="full"><label data-i="comment"></label><input id="comment" maxlength="160" data-i-placeholder="commentHint"></div><div class="full"><button onclick="save()" data-i="save"></button> <button id="resetRoute" class="secondary" onclick="resetForm()"></button><div id="formErr"></div></div></div></section><div class="box"><h2 data-i="history"></h2><div class="row"><div><label data-i="from"></label><input type="date" id="date_from"></div><div><label data-i="to"></label><input type="date" id="date_to"></div><div><label data-i="route"></label><select id="route_id"><option value="">Все / Tümü</option></select></div><div><label data-i="card"></label><input id="filter_card"></div><div><label data-i="timeFrom"></label><input type="time" id="time_from"></div><div><label data-i="timeTo"></label><input type="time" id="time_to"></div><div><label data-i="origin"></label><input id="filter_origin"></div><div><label data-i="historyStatus"></label><select id="histStatus"><option value="all" data-i="allStatuses"></option><option value="booked" data-i="bookedHistory"></option><option value="cancelled" data-i="cancelledQr"></option></select></div></div><button style="margin-top:14px" onclick="historyLoad()" data-i="filter"></button><p class="muted small" data-i="retention"></p><div id="hist" class="scroll"></div></div></div><section id="whitePanel" style="display:none"><div class="row"><div class="box"><h2 data-i="excelTitle"></h2><p class="muted small" data-i="excelHint"></p><input type="file" id="excelFile" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onchange="inspectExcel()"><div id="excelChoices" style="display:none"><label data-i="sheet"></label><select id="excelSheet" onchange="selectExcelSheet()"></select><label data-i="column"></label><select id="excelColumn" onchange="selectExcelColumn()"></select><label data-i="firstRow"></label><input id="excelFirstRow" type="number" value="1" min="1" max="50000" oninput="invalidatePreview()"><label data-i="mode"></label><select id="excelMode"><option value="append" data-i="append"></option><option value="replace" data-i="replace"></option></select><button style="margin-top:8px" onclick="previewExcel()" data-i="preview"></button><div id="excelStats" class="small"></div><button id="excelImport" disabled onclick="importExcel()" data-i="importExcel"></button></div><div id="excelError"></div></div><div class="box"><h2 data-i="whitelist"></h2><div id="whiteCount" class="muted small"></div><label data-i="search"></label><input id="whiteSearch" inputmode="numeric" oninput="searchWhitelist()"><div id="whiteResults" class="small"></div><details><summary data-i="editList"></summary><p class="muted small" data-i="whitelistHint"></p><textarea id="allowed" rows="10" spellcheck="false"></textarea><button onclick="saveWhitelist()" data-i="saveWhitelist"></button></details><div id="whiteStatus" class="small"></div></div></div></section><section id="qrPanel" style="display:none"><div class="box"><h2 data-i="qrList"></h2><div class="compact-form"><div class="full"><label data-i="qrSearch"></label><input id="qrSearchInput" type="search" onkeydown="if(event.key==='Enter')loadQr(0)"></div><div><label data-i="qrDate"></label><input type="date" id="qrDate"></div><div><label data-i="qrTime"></label><input type="time" id="qrTime"></div><div><label data-i="qrStatus"></label><select id="qrStatus"><option value="all" data-i="allStatuses"></option><option value="active" data-i="validQr"></option><option value="expired" data-i="expiredQr"></option><option value="cancelled" data-i="cancelledQr"></option></select></div><div><label>&nbsp;</label><button onclick="loadQr(0)" data-i="filter"></button></div></div><div id="qrCount" class="muted small"></div><div id="qrActionError"></div><div id="qrResults" class="scroll"></div><div class="row"><button id="qrPrev" class="secondary" onclick="loadQr(qrOffset-30)" data-i="prevPage"></button><button id="qrNext" class="secondary" onclick="loadQr(qrOffset+30)" data-i="nextPage"></button></div></div><div class="box"><h2 data-i="verify"></h2><p class="muted small" data-i="verifyHint"></p><button onclick="scan()" data-i="camera"></button> <button class="secondary" onclick="stopScan()" data-i="stop"></button><video id="video" playsinline></video><label data-i="qr"></label><input id="qrtext"><button style="margin-top:10px" onclick="verify()" data-i="check"></button><div id="result"></div></div></section><section id="stopsPanel" style="display:none"><div class="row"><div class="box"><h2 data-i="stopList"></h2><input id="stopSearchInput" type="search" data-i-placeholder="stopSearch" oninput="renderStops()"><div id="stopListItems"></div><p class="muted small" data-i="stopHint"></p></div><div class="box edit-box"><h2 id="stopFormTitle"></h2><label data-i="stopRu"></label><input id="stopNameRu" maxlength="80"><label data-i="stopTr"></label><input id="stopNameTr" maxlength="80"><label><input id="stopActive" type="checkbox" checked><span data-i="active"></span></label><button onclick="saveStop()" data-i="save"></button> <button id="resetStopButton" class="secondary" onclick="resetStop()"></button><div id="stopError"></div></div></div></section><section id="settingsPanel" style="display:none"><div class="box"><h2 data-i="settingsTitle"></h2><p class="muted small" data-i="settingsHelp"></p><label for="bookingHorizonHours" data-i="settingsHours"></label><input type="number" id="bookingHorizonHours" min="1" max="720" step="1" value="48" style="max-width:180px"><button id="settingsSaveButton" onclick="saveSettings()" data-i="settingsSave" style="margin-left:8px"></button><p id="settingsStatus" class="muted small"></p><hr><h2><span data-i="driversTitle"></span> <span id="driverCount">0/10</span></h2><p class="small muted" data-i="driversHelp"></p><div id="driverList"></div><button id="driverAddButton" class="secondary" onclick="resetDriver()" data-i="driverNew"></button><form id="driverForm" class="compact-form" onsubmit="event.preventDefault();saveDriver()"><h2 class="full" id="driverFormTitle"></h2><div><label for="driverLogin" data-i="driverLoginLabel"></label><input id="driverLogin" minlength="3" maxlength="40" pattern="[a-zA-Z0-9_.-]{3,40}" autocomplete="off" required></div><div><label for="driverName" data-i="driverNameLabel"></label><input id="driverName" maxlength="80"></div><div><label for="driverPassword" data-i="driverPasswordLabel"></label><input id="driverPassword" type="password" maxlength="128" autocomplete="new-password"><p class="small muted" data-i="driverPasswordHint"></p></div><div><label><input type="checkbox" id="driverActive" checked><span data-i="active"></span></label></div><div class="full"><button id="driverSaveButton" type="submit" data-i="save"></button> <button type="button" class="secondary" onclick="resetDriver()" data-i="cancelEdit"></button><p id="driverStatus" class="small" role="status"></p></div></form></div></section></main><script>
 const B='/bus';let lang=['ru','tr'].includes(localStorage.getItem('bus-lang'))?localStorage.getItem('bus-lang'):'ru',editId=null,routesData=[],historyRoutes=[],stream=null,whiteCards=[],whiteFile=null,whiteSheets=[],qrOffset=0,qrTotal=0,stopsData=[],stopEditId=null;const T={ru:{admin:'Управление автобусами',scheduleTab:'Расписание',stops:'Остановки',stopList:'Справочник остановок',stopSearch:'Найти остановку',stopNew:'Новая остановка',stopEdit:'Редактирование остановки',stopRu:'Название на русском',stopTr:'Название на турецком',stopHint:'Неактивные остановки не предлагаются для новых рейсов.',qrList:'Бронирования',qrSearch:'Номер брони, пропуска или маршрут',qrDate:'Дата рейса',qrTime:'Время',qrStatus:'Статус',allStatuses:'Все',validQr:'Действует',expiredQr:'Не действует',cancelledQr:'Отменена',bookedHistory:'Забронирована',cancelBooking:'Отменить бронь',cancelBookingConfirm:'Отменить все рейсы, которые ещё не отправились? Уже начавшиеся рейсы сохранятся в истории.',historyStatus:'Статус брони',qrApplication:'Заявка',qrDecoded:'Расшифровка QR',qrCard:'Пропуск',qrPosition:'Запись',showQr:'Показать QR',hideQr:'Скрыть QR',prevPage:'← Назад',nextPage:'Далее →',findRoute:'Поиск по рейсу, направлению или времени',forwardList:'В магазин',reverseList:'В камп',excelTitle:'Загрузка Excel',excelHint:'Файл .xlsx до 5 МБ. Выберите лист и столбец с номерами.',sheet:'Лист',column:'Столбец с номерами',firstRow:'Начать со строки',mode:'Режим загрузки',append:'Добавить к списку',replace:'Заменить список',preview:'Проверить файл',importExcel:'Загрузить номера',search:'Найти номер',editList:'Редактировать список вручную',found:'Найдено: ',totalCards:'Всего номеров: ',imported:'Сохранено. Всего номеров: ',previewValid:'Корректных строк: ',previewUnique:'Уникальных: ',previewDuplicate:'Повторов: ',previewInvalid:'Ошибочных строк (не будут добавлены): ',previewRows:'Номера строк с ошибками: ',previewExisting:'Уже в списке: ',previewNew:'Новых: ',replaceConfirm:'Заменить весь белый список номерами из Excel?',schedule:'Расписание',weekdays:'Дни недели',day0:'Пн',day1:'Вт',day2:'Ср',day3:'Чт',day4:'Пт',day5:'Сб',day6:'Вс',daily:'Ежедневно',weekdaysOnly:'Будни',name:'Название рейса',origin:'Пункт отправления',destination:'Пункт назначения',direction:'Направление рейса',chooseOrigin:'Выберите пункт',camp:'Камп',shop:'Магазин',directRoute:'Прямой',reverseRoute:'Обратный',departureTime:'Время отправления',newForm:'Новый рейс',editForm:'Редактирование рейса',clearForm:'Очистить',cancelEdit:'Отменить',capacity:'Мест',serviceDate:'Дата рейса (необязательно)',comment:'Комментарий к рейсу (необязательно)',commentHint:'Например: автобус 33 ABC 123, парковка № 2',active:'Активен',save:'Сохранить',new:'Новый рейс',whitelist:'Разрешённые пропуска',whitelistHint:'По одному номеру в строке. Записаться могут только номера из этого списка.',saveWhitelist:'Сохранить список',whiteSaved:'Список сохранён. Номеров: ',history:'История поездок',from:'Дата с',to:'Дата по',route:'Рейс',card:'Номер пропуска',timeFrom:'Время с',timeTo:'Время по',filter:'Показать',retention:'История хранится 6 месяцев.',verify:'Проверка QR',verifyHint:'Отсканируйте QR камерой или вставьте его содержимое.',camera:'Открыть камеру',stop:'Остановить',qr:'Содержимое QR',check:'Проверить',edit:'Изменить',deleteRoute:'Удалить',deleteConfirm:'Удалить рейс?',deleted:'Удалён',inactive:'Не действует',on:'Активен',fortune:'Пожелание',noScan:'Камера или сканирование QR не поддерживается этим браузером.',settingsTab:'Настройки',settingsTitle:'Настройки бронирования',settingsHours:'Горизонт бронирования, часов',settingsHelp:'Бронирование разрешено только на указанное число часов вперёд от текущего времени (1–720). Уже оформленные брони сохраняются.',settingsSave:'Сохранить',settingsSaved:'Сохранено.',settingsInvalid:'Введите целое число от 1 до 720.',driversTitle:'Аккаунты водителей',driversHelp:'До 10 аккаунтов, включая отключённые. Удалите ненужный, чтобы освободить место.',driverNew:'Добавить водителя',driverEdit:'Изменить аккаунт',driverLoginLabel:'Логин',driverNameLabel:'Имя водителя / автобус',driverPasswordLabel:'Пароль / сброс пароля',driverPasswordHint:'8–128 символов. При изменении оставьте пустым, чтобы сохранить текущий пароль.',driverDeleteConfirm:'Удалить аккаунт водителя? Вход будет закрыт сразу.',driverInvalid:'Логин: 3–40 латинских букв, цифр, _, . или -. Имя: до 80 символов. Пароль: 8–128 символов.'},tr:{admin:'Otobüs yönetimi',scheduleTab:'Seferler',stops:'Duraklar',stopList:'Durak listesi',stopSearch:'Durak ara',stopNew:'Yeni durak',stopEdit:'Durağı düzenle',stopRu:'Rusça adı',stopTr:'Türkçe adı',stopHint:'Pasif duraklar yeni seferlerde gösterilmez.',qrList:'Rezervasyonlar',qrSearch:'Rezervasyon, kart veya güzergâh',qrDate:'Sefer tarihi',qrTime:'Saat',qrStatus:'Durum',allStatuses:'Tümü',validQr:'Geçerli',expiredQr:'Süresi doldu',cancelledQr:'İptal edildi',bookedHistory:'Rezerve edildi',cancelBooking:'Rezervasyonu iptal et',cancelBookingConfirm:'Henüz kalkmamış tüm seferler iptal edilsin mi? Başlayan seferler geçmişte korunur.',historyStatus:'Rezervasyon durumu',qrApplication:'Rezervasyon',qrDecoded:'QR içeriği',qrCard:'Kart',qrPosition:'Kayıt',showQr:'QR göster',hideQr:'QR gizle',prevPage:'← Önceki',nextPage:'Sonraki →',findRoute:'Sefer, yön veya saat ara',forwardList:'Mağazaya',reverseList:'Kampa',excelTitle:'Excel yükle',excelHint:'En fazla 5 MB .xlsx dosyası. Kart sütununu ve sayfayı seçin.',sheet:'Sayfa',column:'Kart numarası sütunu',firstRow:'Başlangıç satırı',mode:'Yükleme modu',append:'Listeye ekle',replace:'Listeyi değiştir',preview:'Dosyayı kontrol et',importExcel:'Kartları yükle',search:'Kart numarası ara',editList:'Listeyi elle düzenle',found:'Bulunan: ',totalCards:'Toplam kart: ',imported:'Kaydedildi. Toplam kart: ',previewValid:'Geçerli satır: ',previewUnique:'Benzersiz: ',previewDuplicate:'Tekrar: ',previewInvalid:'Hatalı satır (eklenmeyecek): ',previewRows:'Hatalı satır numaraları: ',previewExisting:'Listede mevcut: ',previewNew:'Yeni: ',replaceConfirm:'İzin listesinin tamamı Excel içeriğiyle değiştirilsin mi?',schedule:'Seferler',weekdays:'Haftanın günleri',day0:'Pzt',day1:'Sal',day2:'Çar',day3:'Per',day4:'Cum',day5:'Cmt',day6:'Paz',daily:'Her gün',weekdaysOnly:'Hafta içi',name:'Sefer adı',origin:'Kalkış noktası',destination:'Varış noktası',direction:'Sefer yönü',chooseOrigin:'Nokta seçin',camp:'Kamp',shop:'Mağaza',directRoute:'Gidiş',reverseRoute:'Dönüş',departureTime:'Kalkış saati',newForm:'Yeni sefer',editForm:'Seferi düzenle',clearForm:'Temizle',cancelEdit:'İptal',capacity:'Koltuk',serviceDate:'Sefer tarihi (isteğe bağlı)',comment:'Sefer açıklaması (isteğe bağlı)',commentHint:'Örneğin: 33 ABC 123, 2 numaralı otopark',active:'Aktif',save:'Kaydet',new:'Yeni sefer',whitelist:'İzin verilen kartlar',whitelistHint:'Her satıra bir kart numarası yazın. Yalnızca listedeki kartlar rezervasyon yapabilir.',saveWhitelist:'Listeyi kaydet',whiteSaved:'Liste kaydedildi. Kart sayısı: ',history:'Yolculuk geçmişi',from:'Başlangıç tarihi',to:'Bitiş tarihi',route:'Sefer',card:'Kart numarası',timeFrom:'Başlangıç saati',timeTo:'Bitiş saati',filter:'Göster',retention:'Geçmiş 6 ay saklanır.',verify:'QR doğrulama',verifyHint:'QR kodunu kamerayla tarayın veya içeriğini yapıştırın.',camera:'Kamerayı aç',stop:'Durdur',qr:'QR içeriği',check:'Doğrula',edit:'Düzenle',deleteRoute:'Sil',deleteConfirm:'Sefer silinsin mi?',deleted:'Silindi',inactive:'Pasif',on:'Aktif',fortune:'Dilek',noScan:'Bu tarayıcı kamera veya QR taramayı desteklemiyor.',settingsTab:'Ayarlar',settingsTitle:'Rezervasyon ayarları',settingsHours:'Rezervasyon süresi, saat',settingsHelp:'Rezervasyon yalnızca şu andan itibaren belirtilen saat sayısı içinde yapılabilir (1–720). Mevcut rezervasyonlar korunur.',settingsSave:'Kaydet',settingsSaved:'Kaydedildi.',settingsInvalid:'1 ile 720 arasında tam sayı girin.',driversTitle:'Sürücü hesapları',driversHelp:'Pasif hesaplar dahil en fazla 10 hesap. Yer açmak için kullanılmayan hesabı silin.',driverNew:'Sürücü ekle',driverEdit:'Hesabı düzenle',driverLoginLabel:'Kullanıcı adı',driverNameLabel:'Sürücü adı / otobüs',driverPasswordLabel:'Parola / parola sıfırlama',driverPasswordHint:'8–128 karakter. Düzenlerken mevcut parolayı korumak için boş bırakın.',driverDeleteConfirm:'Sürücü hesabı silinsin mi? Erişim hemen kapanır.',driverInvalid:'Kullanıcı adı: 3–40 Latin harfi, rakam, _, . veya -. Ad: en fazla 80 karakter. Parola: 8–128 karakter.'}};function e(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}function renderLanguage(){localStorage.setItem('bus-lang',lang);document.querySelectorAll('[data-i]').forEach(x=>x.textContent=T[lang][x.dataset.i]);document.querySelectorAll('[data-i-placeholder]').forEach(x=>x.placeholder=T[lang][x.dataset.iPlaceholder]);renderRoutes();searchWhitelist();renderDrivers();updateFormTitle();renderStops();populateStopChoices();updateStopFormTitle();if(qrPanel.style.display!=='none')loadQr(qrOffset)}async function loadSettings(){try{let v=await api('/api/admin/settings');bookingHorizonHours.value=v.hours;settingsStatus.textContent=''}catch(x){settingsStatus.textContent=x.message}await loadDrivers()}async function saveSettings(){settingsStatus.textContent='';let hours=Number(bookingHorizonHours.value);if(!Number.isInteger(hours)||hours<1||hours>720){settingsStatus.textContent=T[lang].settingsInvalid;return}settingsSaveButton.disabled=true;try{let v=await api('/api/admin/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({hours})});bookingHorizonHours.value=v.hours;settingsStatus.textContent=T[lang].settingsSaved}catch(x){settingsStatus.textContent=x.message}finally{settingsSaveButton.disabled=false}}let driversData=[],driverEditId=null,driverBusy=false;
 function renderDrivers(){

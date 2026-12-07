@@ -1,3 +1,4 @@
+import io
 import os
 import sys
 import socket
@@ -13,6 +14,8 @@ from zoneinfo import ZoneInfo
 from urllib.parse import urlsplit
 
 import requests
+import zxingcpp
+from PIL import Image
 from cryptography.fernet import Fernet
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -225,20 +228,23 @@ with tempfile.TemporaryDirectory(prefix="bus-booking-rules-") as temp:
         require(refused.status_code == 409 and code(refused) == "LEG_NOT_CANCELLABLE",
                 "Recorded boarding must not be cancellable")
 
-        # Overlapping boarding windows must require an explicit leg choice.
-        make_roundtrip('000105', overlap_forward, overlap_reverse, overlap_forward_time, overlap_reverse_time)
+        # Each direction has an issuer-signed QR. The driver cannot disambiguate a generic one.
+        round_ticket = make_roundtrip('000105', overlap_forward, overlap_reverse, overlap_forward_time, overlap_reverse_time)
         overlap_url = origin + post('/bus/api/find-booking', {'card': '000105'}).json()['items'][0]['url']
-        choice = post('/bus/api/scanner/verify', {'token': overlap_url, 'record': False}).json()
-        require(choice['reason'] == 'choose_trip' and len(choice['choices']) == 2,
-                'Overlapping windows require a trip selector')
-        selected_leg = choice['choices'][1]['id']
-        chosen_boarding = post('/bus/api/scanner/verify', {'token': overlap_url, 'leg_id': selected_leg},
-                               cookies=driver.cookies).json()
-        require(chosen_boarding['allowed'] and chosen_boarding['legs'][0]['id'] == selected_leg,
-                'Manual leg selection did not record the selected trip')
+        forward_leg, return_leg = [row[0] for row in leg_rows('000105')]
+        for payload in ({'record': False}, {'leg_id': return_leg}):
+            refused = post('/bus/api/scanner/verify', {'token': overlap_url, **payload}, cookies=driver.cookies).json()
+            require(refused['reason'] == 'trip_qr_required' and 'choices' not in refused, refused)
+        png = get(round_ticket + '/qr', params={'leg_id': return_leg})
+        png.raise_for_status()
+        leg_qr = zxingcpp.read_barcode(Image.open(io.BytesIO(png.content))).text
+        override = post('/bus/api/scanner/verify', {'token': leg_qr, 'leg_id': forward_leg}, cookies=driver.cookies).json()
+        require(not override['allowed'], 'Cannot override direction signed by the ticket issuer')
+        returned = post('/bus/api/scanner/verify', {'token': leg_qr}, cookies=driver.cookies).json()
+        require(returned['allowed'] and returned['legs'][0]['id'] == return_leg, returned)
         with sqlite3.connect(dbfile) as db:
             rows = db.execute("SELECT leg_id FROM boardings WHERE card='000105'").fetchall()
-            require(rows == [(selected_leg,)], 'Overlap must record exactly one selected leg')
+            require(rows == [(return_leg,)], 'Only the exact booked return leg can be recorded')
 
         # Split cancellations remain in booking history and admin view.
         history = get("/bus/api/admin/history", auth=auth).json()
@@ -256,8 +262,9 @@ with tempfile.TemporaryDirectory(prefix="bus-booking-rules-") as temp:
         require('CARD_NOT_ALLOWED' in translated and 'NO_CANCELLABLE_LEGS' in translated,
                 "Short error explanations missing from passenger translations")
         scanner_html = get("/bus/scanner/").text
-        require("record:false" in scanner_html and "credentials:'same-origin'" in scanner_html and "X-Scanner-Code" not in scanner_html,
-                "Scanner UI must distinguish preview from authorized recording")
+        require("authRequest('boardings'" in scanner_html and "credentials:'same-origin'" in scanner_html
+                and "X-Scanner-Code" not in scanner_html,
+                "Queued recordings must use the authenticated boarding endpoint")
         print("PASS: both mixed-direction rebooking scenarios, finished roundtrip, one pending booking, per-leg cancellation, secure/idempotent driver boarding, recorded history")
     finally:
         server.terminate()
