@@ -27,6 +27,7 @@ vm.createContext(context);vm.runInContext(script,context);
  assert.equal(vm.runInContext('last.reason',context),'storageError');
  // This VM exercises UI decisions. The Chromium test covers the actual IndexedDB transactions.
  const entries=new Map();
+ context.syncLegacy=async()=>{};
  context.readArchive=async()=>null; // Chromium tests supply the server-issued snapshot.
  context.refreshArchive=async()=>{};
  context.queueTransaction=async(mode,work)=>work({add(entry){entries.set(entry.event_id,entry)}});
@@ -79,8 +80,8 @@ vm.createContext(context);vm.runInContext(script,context);
  assert([...entries.values()].some(row=>row.token==='wrong-ack' && row.state==='pending'));
  assert.equal(nodes.resultTitle.textContent,'Sunucu kaydı onaylamadı');
  context.fetch=originalFetch;
- await context.startCamera();assert.strictEqual(nodes.camera.hidden,false);assert(timers.some(x=>x.ms===250));assert(nodes.scanBtn.textContent.includes('durdur'));
- nodes.scanBtn.events.click();assert(stopped);assert(nodes.camera.hidden);
+ await context.startCamera();assert.strictEqual(nodes.camera.hidden,false);assert(timers.some(x=>x.ms===250));assert.equal(nodes.scanBtn.textContent,'QR');assert(nodes.stopBtn.textContent.includes('kapat'));assert(!nodes.stopBtn.hidden);
+ nodes.stopBtn.events.click();assert(stopped);assert(nodes.camera.hidden);await context.startCamera('pass');assert.equal(vm.runInContext('scanMode',context),'pass');nodes.stopBtn.events.click();
  await context.startCamera();context.document.hidden=true;visibility();assert(stopped);assert.strictEqual(nodes.camera.hidden,true);assert(nodes.result.hidden);
  context.document.hidden=false;let resolve;
  context.fetch=(_url,opts)=>new Promise(done=>{resolve=()=>done({ok:true,json:async()=>({event_id:JSON.parse(opts.body).event_id,allowed:true,card:'123456',remaining_ms:10000,legs:[]})})});

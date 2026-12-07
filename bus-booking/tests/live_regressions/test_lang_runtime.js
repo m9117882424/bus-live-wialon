@@ -17,8 +17,10 @@ const p=JSON.parse(execFileSync('python3',['-c',py],{encoding:'utf8',stdio:['ign
 const script=s=>s.split('<script>').pop().split('</script>')[0];
 const home=script(p.HTML.find(s=>s.includes("const B='/bus';")));
 const ticket=p.CANCEL_CONFIRM_SCRIPT[0]+script(p.TICKET.find(s=>s.includes('let data=/*DATA*/')));
+const checkPath='/bus/check/BUS-0123456789/abcdefghijklmnopqrstuv';
 const check=p.CANCEL_CONFIRM_SCRIPT[0]+script(p.CHECK_SCRIPT.find(s=>s.includes('const checkCard=/*CARD*/')))
   .replace('/*CARD*/','"001234"').replace('/*CODE*/','"BUS-0123456789"')
+  .replace('/*CHECK_PATH*/',JSON.stringify(checkPath))
   .replace('/*SIGNATURE*/','"abcdefghijklmnopqrstuv"').replace('/*CAN_CANCEL*/','true').replace('/*LOOKUP_CANCEL*/','false')
   .replace('/*BOOKING_LANG*/','"ky"').replace('/*LEG_COUNT*/','1').replace('/*FORTUNES*/',JSON.stringify({ru:'wish',tr:'wish-tr',kk:'wish-kk',tk:'wish-tk',zh:'愿您一路顺畅！'}));
 const window={};
@@ -121,7 +123,9 @@ async function run(){
   assert.equal(reloadedCheck.el('languageSelect').value,'zh');
   assert.equal(reloadedCheck.el('checkFortuneText').textContent,'愿您一路顺畅！');
   reloadedCheck.el('fileLang').value='zh';vm.runInContext("downloadCheck('jpg')",reloadedCheck.context);
-  assert.ok(reloadedCheck.context.location.href.endsWith('/download/jpg?lang=zh'));
+  assert.equal(reloadedCheck.context.location.href,checkPath+'/download/jpg?lang=zh');
+  vm.runInContext("downloadCheck('jpg',17)",reloadedCheck.context);
+  assert.equal(reloadedCheck.context.location.href,checkPath+'/download/jpg?lang=zh&leg_id=17');
   vm.runInContext("setCheckLang('en')",c.context);
   assert.equal(c.el('checkOk').textContent,window.BusPassengerL10n.check.en.ok);
   assert.equal(c.preference(),'en');
@@ -130,6 +134,8 @@ async function run(){
   const oldCheck=domContext('fr'); vm.runInContext(check,oldCheck.context);
   assert.equal(oldCheck.el('languageSelect').value,'ru');
   const zh=domContext('ru');vm.runInContext(home,zh.context);
+  // Apply the mocked server's booking window before selecting a trip.
+  await vm.runInContext('load()',zh.context);
   vm.runInContext("setLang('zh');chosen={id:1};card.value='001234'",zh.context);
   assert.equal(zh.preference(),'zh');
   const reloadHome=domContext(zh.preference());vm.runInContext(home,reloadHome.context);

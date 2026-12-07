@@ -34,9 +34,9 @@ with tempfile.TemporaryDirectory(prefix="bus-scud-browser-") as tmp:
   assert requests.post(admin+"/bus/api/admin/scud/import",auth=auth,data=b"x"*(MAX_BYTES+1),timeout=10).status_code==413
   assert requests.post(admin+"/bus/api/admin/scud/import",auth=auth,headers={"Origin":"https://other.invalid"},data=b"bad",timeout=5).status_code==403
   assert requests.get(admin+"/bus/api/admin/scud/status",auth=auth,timeout=5).json()["records"]==0
-  rows=[("33KY555",card,plan+timedelta(seconds=delta)) for card,delta in [("900001",-1800),("900002",-60),("900003",300),("900004",301),("900005",-1801),("900002",-60)]]
+  rows=[("33KY555",card,plan+timedelta(seconds=delta)) for card,delta in [("900001",-1800),("900002",-60),("900003",1800),("900004",1801),("900005",-1801),("900002",-60)]]
   rows += [("70ACB112","900006",plan),("99AB111","900007",plan)]
-  one=temp/"one.xlsx";two=temp/"two.xlsx";one.write_bytes(workbook(rows));two.write_bytes(workbook([rows[1],("33KY555","900003",plan+timedelta(minutes=1))]))
+  one=temp/"one.xlsx";two=temp/"two.xlsx";one.write_bytes(workbook(rows));two.write_bytes(workbook([rows[1],("33KY555","900002",plan+timedelta(minutes=1))]))
   subprocess.run(["node",str(root/"tests/scud_browser.js"),admin,analytics,day,str(one),str(two)],cwd=root,env=env,check=True,timeout=100)
   status=requests.get(admin+"/bus/api/admin/scud/status",auth=auth,timeout=5).json();assert status["records"]==8 and len(status["imports"])==3
   content=requests.get(analytics+"/analytics/api/export.xlsx",params={"start":day,"end":day},timeout=10).content

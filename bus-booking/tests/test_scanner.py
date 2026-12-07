@@ -24,8 +24,8 @@ with tempfile.TemporaryDirectory(prefix='bus-scanner-') as temp:
  signed,reverse=[app.qr_leg_url(request,booking,leg['id']) for leg in legs]
  def scan(value,at,leg_id=None):
   with patch.object(app,'now',return_value=at):return app.scanner_verify(app.Verify(token=value,leg_id=leg_id,record=False),request)
- assert scan(signed,departure-timedelta(minutes=20,seconds=1))['reason']=='outside_window'
- start=scan(signed,departure-timedelta(minutes=20));assert start['allowed'] and start['card']=='123456' and len(start['legs'])==1
+ assert scan(signed,departure-timedelta(minutes=30,seconds=1))['reason']=='outside_window'
+ start=scan(signed,departure-timedelta(minutes=30));assert start['allowed'] and start['card']=='123456' and len(start['legs'])==1
  assert start['legs'][0]['origin_tr']=='Kamp'
  overlap=departure+timedelta(minutes=20)
  for exact,leg in zip((signed,reverse),legs):
@@ -67,4 +67,4 @@ with tempfile.TemporaryDirectory(prefix='bus-scanner-') as temp:
   raw_both=Path(temp)/'round-trip.rgba';raw_both.write_bytes(both.tobytes())
   subprocess.run([node,str(ROOT/'tests/test_scanner_decode.js'),str(raw),str(size),signed,
                   str(raw_both),str(both.width),str(both.height),reverse],check=True)
- print('PASS: scanner signed and legacy QR, both legs, exact 20-minute windows, cancellation, expiry and PWA')
+ print('PASS: scanner signed and legacy QR, both legs, exact 30-minute lead and 20-minute grace, cancellation, expiry and PWA')

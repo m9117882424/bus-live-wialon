@@ -4,7 +4,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 import io,os,socket,sqlite3,subprocess,sys,tempfile,time
 import requests,zxingcpp
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfReader
 from cryptography.fernet import Fernet
 
@@ -28,6 +28,23 @@ with tempfile.TemporaryDirectory(prefix='bus-scanner-http-') as temp:
    r=requests.get(base+f'/scanner/icon-{size}.png',timeout=5);r.raise_for_status();assert Image.open(io.BytesIO(r.content)).size==(size,size)
   assert requests.get(base+'/scanner/jsQR.js',timeout=5).status_code==200
   worker=requests.get(base+'/scanner/sw.js',timeout=5);worker.raise_for_status();assert 'fetch(e.request)' in worker.text
+  # The deployed pass-camera workflow extracts the six red printed digits.
+  # Recognition requires an active driver and does not itself record a boarding.
+  assert 'id="passBtn"' in page.text and 'id="stopBtn"' in page.text
+  frame=Image.new('RGB',(400,110),'white')
+  font=ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',54)
+  ImageDraw.Draw(frame).text((20,20),'123456',fill='#e31d25',font=font)
+  out=io.BytesIO();frame.save(out,format='PNG')
+  camera=base+'/api/scanner/read-pass';headers={'Content-Type':'image/png'}
+  assert requests.post(camera,data=out.getvalue(),headers=headers,timeout=5).status_code==401
+  credentials={'login':'test_ocr','password':'synthetic-password'}
+  requests.post(base+'/api/admin/drivers',auth=auth,json={**credentials,'display_name':'OCR fixture'},timeout=5).raise_for_status()
+  with requests.Session() as driver:
+   driver.post(base+'/api/scanner/login',json=credentials,timeout=5).raise_for_status()
+   response=driver.post(camera,data=out.getvalue(),headers=headers,timeout=10)
+   response.raise_for_status();assert response.json()=={'card':'123456'}
+  with sqlite3.connect(dbpath) as db:
+   assert db.execute('SELECT count(*) FROM boardings').fetchone()[0]==0
   current=datetime.now(ZoneInfo('Europe/Istanbul'));departure=current+timedelta(minutes=10);day=departure.date().isoformat();clock=departure.strftime('%H:%M')
   route=requests.post(base+'/api/admin/routes',auth=auth,json={'name':'Synthetic','origin':'Камп','destination':'Магазин','direction':'forward','forward_time':clock,'reverse_time':clock,'capacity':50,'service_date':day},timeout=5);route.raise_for_status()
   rid=requests.get(base+'/api/admin/routes',auth=auth,timeout=5).json()[0]['id']
@@ -44,7 +61,7 @@ with tempfile.TemporaryDirectory(prefix='bus-scanner-http-') as temp:
    with sqlite3.connect(dbpath) as db:
     db.execute('UPDATE legs SET date=?,departure=? WHERE booking_id=(SELECT id FROM bookings WHERE token=?)',(target.date().isoformat(),target.strftime('%H:%M'),token))
     db.execute('UPDATE bookings SET expires=? WHERE token=?',((target+timedelta(minutes=30)).isoformat(),token));db.commit()
-  set_departure(23);assert scan(qr)['reason']=='outside_window'
+  set_departure(33);assert scan(qr)['reason']=='outside_window'
   set_departure(-23);assert scan(qr)['reason']=='outside_window'
   set_departure(10);r=requests.post(base+'/api/ticket/'+token+'/cancel',json={'confirm':True},timeout=5);r.raise_for_status()
   assert scan(qr)['reason']=='cancelled'

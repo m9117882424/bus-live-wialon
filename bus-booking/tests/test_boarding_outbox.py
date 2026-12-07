@@ -57,6 +57,10 @@ class BoardingOutboxTests(unittest.TestCase):
         else:
             raise RuntimeError('Test server did not start')
 
+        settings = cls.origin + '/bus/api/admin/settings'
+        baseline = requests.get(settings, auth=AUTH, timeout=5).json()
+        assert baseline['offline_boarding'] is False and baseline['boarding_lead_minutes'] == 30
+        requests.put(settings, auth=AUTH, json={'hours': 48, 'offline_boarding': True}, timeout=5).raise_for_status()
         cls.drivers = []
         for login in ('outbound', 'replacement'):
             account = requests.post(cls.origin + '/bus/api/admin/drivers', auth=AUTH, timeout=5,

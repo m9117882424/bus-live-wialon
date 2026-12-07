@@ -32,6 +32,8 @@ RECORD_PATH = '/bus/api/scanner/boardings'
 
 def seed(origin):
     auth = ('admin', PASSWORD)
+    requests.put(origin + '/bus/api/admin/settings', auth=auth,
+                 json={'hours': 48, 'offline_boarding': True}, timeout=5).raise_for_status()
 
     def post(path, payload, admin=False):
         response = requests.post(origin + '/bus/api/' + path, json=payload,

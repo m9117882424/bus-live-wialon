@@ -71,10 +71,16 @@ with tempfile.TemporaryDirectory(prefix='bus-duplicate-') as temp:
   assert book(alt).json()['detail']['code']=='ACTIVE_BOOKING_EXISTS'
   assert len(find().json()['items'])==1
   assert requests.post(base+'/api/ticket/'+token2+'/cancel',json={'confirm':True},timeout=5).status_code==200
-  assert not find().json()['items']
+  # The departed outbound remains discoverable until the confirmation expires.
+  [partial]=find().json()['items']
+  assert [leg['origin'] for leg in partial['legs']]==['Камп']
   fresh=book(alt);fresh.raise_for_status();token3=fresh.json()['url'].rsplit('/',1)[1]
+  assert len(find().json()['items'])==2  # A visible departed booking does not block the new one.
   with sqlite3.connect(dbpath) as db:
-   db.execute('UPDATE legs SET date=? WHERE booking_id=(SELECT id FROM bookings WHERE token=?)',(yesterday,token3));db.commit()
+   db.execute('UPDATE bookings SET expires=? WHERE token=?',((datetime.now(ZoneInfo('Europe/Istanbul'))-timedelta(seconds=1)).isoformat(),token2))
+   recent=datetime.now(ZoneInfo('Europe/Istanbul'))-timedelta(minutes=5)
+   db.execute('UPDATE legs SET date=?,departure=? WHERE booking_id=(SELECT id FROM bookings WHERE token=?)',(recent.date().isoformat(),recent.strftime('%H:%M:%S'),token3))
+   db.execute('UPDATE bookings SET expires=? WHERE token=?',((recent+timedelta(minutes=30)).isoformat(),token3))
   # The still-valid confirmation remains discoverable after departure, but no longer blocks a new trip.
   assert len(find().json()['items'])==1
   assert book(out).status_code==200

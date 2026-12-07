@@ -126,19 +126,26 @@ with tempfile.TemporaryDirectory(prefix='bus-cancel-test-') as tmp:
             with sqlite3.connect(dbpath) as db:
                 yesterday=(datetime.now(ZoneInfo('Europe/Istanbul')).date()-timedelta(days=1 if who=='passenger' else 3)).isoformat()
                 db.execute('UPDATE legs SET date=? WHERE booking_id=(SELECT id FROM bookings WHERE code=?) AND route_id=?',(yesterday,started_code,out));db.commit()
-            qr_bytes=requests.get(host+started.json()['url']+'/qr',timeout=10).content
-            old_qr=zxingcpp.read_barcode(Image.open(io.BytesIO(qr_bytes))).text
+            with sqlite3.connect(dbpath) as db:
+                leg_ids=dict(db.execute('SELECT direction,id FROM legs WHERE booking_id=(SELECT id FROM bookings WHERE code=?)',(started_code,)))
+            signed={}
+            for direction,leg_id in leg_ids.items():
+                qr=requests.get(host+started.json()['url']+'/qr',params={'leg_id':leg_id},timeout=10)
+                qr.raise_for_status()
+                signed[direction]=zxingcpp.read_barcode(Image.open(io.BytesIO(qr.content))).text
             assert requests.get(base+'/api/ticket/'+started_token+'/comments',timeout=5).json()['can_cancel']
             response=passenger_cancel(started_token) if who=='passenger' else admin_cancel(started_code)
             assert response.status_code==200,response.text
-            assert requests.post(base+'/api/admin/verify',auth=auth,json={'token':old_qr},timeout=5).status_code==410
+            assert response.json()=={'ok':True,'cancelled':False,'cancelled_legs':[leg_ids['reverse']]}
+            assert requests.post(base+'/api/admin/verify',auth=auth,json={'token':signed['reverse']},timeout=5).status_code==410
+            assert requests.post(base+'/api/admin/verify',auth=auth,json={'token':signed['forward']},timeout=5).status_code==200
             status=requests.get(base+'/api/ticket/'+started_token+'/comments',timeout=5).json()
-            assert status['cancelled'] and sorted(x['cancelled'] for x in status['comments'])==[0,1]
+            assert not status['cancelled'] and {x['id']:x['cancelled'] for x in status['comments']}=={leg_ids['forward']:0,leg_ids['reverse']:1}
             ticket=requests.get(host+started.json()['url'],timeout=5);ticket.raise_for_status()
             assert '"cancelled": 1' in ticket.text and '"cancelled": 0' in ticket.text
             all_history=requests.get(base+'/api/admin/history',auth=auth,params={'card':card},timeout=5).json()
             rows=[r for r in all_history if r['code']==started_code]
-            assert len(rows)==2 and {r['route_name']:bool(r['cancelled_at']) for r in rows}=={'Туда':False,'Обратно':True}
+            assert len(rows)==2 and {r['route_name']:bool(r['cancelled']) for r in rows}=={'Туда':False,'Обратно':True}
             for state,name in [('booked','Туда'),('cancelled','Обратно')]:
                 filtered=requests.get(base+'/api/admin/history',auth=auth,params={'card':card,'status':state},timeout=5).json()
                 assert [r['route_name'] for r in filtered if r['code']==started_code]==[name]

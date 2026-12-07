@@ -56,17 +56,20 @@ assert.equal(panels.settingsTab.className,'');
 assert.equal(panels.scheduleTab.className,'secondary');
 assert.equal(loaded,1,'Opening Settings refreshes saved configuration');
 
-const methods=adminJs.slice(adminJs.indexOf('async function loadSettings()'),adminJs.indexOf('let driversData=',adminJs.indexOf('async function loadSettings()')));
-assert.ok(methods.startsWith('async function loadSettings()'));
+const methods=adminJs.slice(adminJs.indexOf('function renderBookingSettings('),adminJs.indexOf('let driversData=',adminJs.indexOf('async function loadSettings()')));
+assert.ok(methods.startsWith('function renderBookingSettings('));
 const calls=[];
+const savedSettings={hours:72,boarding_lead_minutes:30,offline_boarding:false,offline_conflicts:[]};
 const context={
   bookingHorizonHours:{value:48},settingsStatus:{textContent:''},settingsSaveButton:{disabled:false},
-  loadDrivers:async()=>{},
+  boardingLeadMinutes:{checkValidity(){return this.value!==''&&Number.isInteger(this.valueAsNumber)&&this.valueAsNumber>=0},
+    get valueAsNumber(){return Number(this.value)}},
+  offlineBoarding:{},offlineConflicts:{replaceChildren(){}},loadDrivers:async()=>{},
   lang:'ru',T:translations,
   api:async(path,opt)=>{
     calls.push({path,opt});
-    if(!opt)return {hours:72};
-    return {hours:JSON.parse(opt.body).hours};
+    if(opt)Object.assign(savedSettings,JSON.parse(opt.body));
+    return {...savedSettings};
   },
   JSON,Number
 };
@@ -84,7 +87,10 @@ vm.runInContext(methods,context);
   assert.equal(calls.length,2);
   assert.equal(calls[1].path,'/api/admin/settings');
   assert.equal(calls[1].opt.method,'PUT');
-  assert.equal(JSON.parse(calls[1].opt.body).hours,48);
+  assert.deepEqual(JSON.parse(calls[1].opt.body),{hours:48});
+  context.boardingLeadMinutes.value='45';context.offlineBoarding.checked=true;
+  await vm.runInContext('saveSettings()',context);
+  assert.deepEqual(JSON.parse(calls[2].opt.body),{hours:48,offline_boarding:true,boarding_lead_minutes:45});
   assert.equal(context.settingsStatus.textContent,translations.ru.settingsSaved);
   console.log('PASS: booking horizon and driver settings entry, RU/TR, validation, PUT and JS syntax');
 })().catch(err=>{console.error(err);process.exitCode=1;});
