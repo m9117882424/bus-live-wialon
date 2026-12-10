@@ -31,7 +31,8 @@
     .scan-actions button[aria-pressed="true"]{background:#07549b;color:#fff}.camera-footer{height:32px}.stop-camera{width:100%;min-height:32px;padding:5px 10px;font-size:13px}
     .camera.pass .frame{inset:36% 12%;border-color:#fff}
     .camera{container-type:size}
-    .camera:not(.pass) .frame{inset:auto;top:50%;left:50%;width:min(52cqw,66cqh);aspect-ratio:1;transform:translate(-50%,-50%)}
+    /* Reserve room below the QR guide for a two-line camera hint. */
+    .camera:not(.pass) .frame{inset:auto;top:calc(50% - 22px);left:50%;width:min(82cqw,calc(100cqh - 60px));aspect-ratio:1;transform:translate(-50%,-50%)}
     .manual-entry .manual-row{height:42px}.manual-entry input{font:inherit;font-size:16px;width:100%;min-width:0;padding:8px 10px;border:1px solid #bacbd7;border-radius:9px}.manual-entry button{min-height:42px;padding:7px 12px;font-size:14px}
     .connection-status{height:28px;line-height:14px}.connection-status>*{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     .queue-slot{height:30px}#queuePanel{display:flex;align-items:center;gap:6px;height:30px}#queueStatus{margin:0;font-size:12px;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#queuePanel button{min-height:30px;padding:4px 8px;font-size:12px}

@@ -118,10 +118,13 @@ def assert_camera_frame_geometry(page):
                     assert frame['width'] > 2 * frame['height'], details
                 else:
                     assert abs(frame['width'] - frame['height']) < 1, details
+                    hint = page.locator('#hint').bounding_box()
+                    assert hint and frame['y'] + frame['height'] <= hint['y'] + 1, details
                 for axis, size in [('x', 'width'), ('y', 'height')]:
                     assert frame[axis] >= view[axis] - 1, details
                     assert frame[axis] + frame[size] <= view[axis] + view[size] + 1, details
-                    assert abs(frame[axis] + frame[size] / 2 - view[axis] - view[size] / 2) < 1, details
+                    if axis == 'x' or pass_mode:
+                        assert abs(frame[axis] + frame[size] / 2 - view[axis] - view[size] / 2) < 1, details
     finally:
         camera.evaluate("(node, enabled) => node.classList.toggle('pass', enabled)", original_pass_mode)
         page.set_viewport_size(original_viewport)
