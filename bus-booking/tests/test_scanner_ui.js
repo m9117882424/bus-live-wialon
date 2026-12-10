@@ -11,9 +11,12 @@ let clockOffset=0;
 class TestDate extends Date {static now(){return Date.now()+clockOffset}}
 const context={document:{hidden:false,documentElement:{},createElement:()=>({appendChild(){},addEventListener(){}}),getElementById:id=>nodes[id],addEventListener:(name,fn)=>{if(name==='visibilitychange')visibility=fn}},window:{addEventListener:(name,fn)=>{if(name==='beforeinstallprompt')installPrompt=fn}},
  navigator:{serviceWorker:{register:async(url,opts)=>{registered={url,scope:opts.scope}}},mediaDevices:{getUserMedia:async()=>({getTracks:()=>[{stop:()=>{stopped=true}}]})}},localStorage:{getItem:()=>null,setItem(){},removeItem(){}},matchMedia:()=>({matches:false}),performance:{now:()=>0},
- Intl,Date:TestDate,AbortController,crypto:require('node:crypto').webcrypto,setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length},clearTimeout(){},
+ Intl,Date:TestDate,AbortController,crypto:require('node:crypto').webcrypto,setTimeout:(fn,ms)=>{timers.push({fn,ms,cancelled:false});return timers.length},clearTimeout(id){if(timers[id-1])timers[id-1].cancelled=true},
  fetch:async(url,options)=>{if(offline)throw Error('offline');return {ok:true,status:200,json:async()=>url.endsWith('/session')?{id:1,login:'driver01',display_name:'BUS 01'}:{...answer,event_id:JSON.parse(options.body).event_id}}}};
 vm.createContext(context);vm.runInContext(script,context);
+function activeTimers(milliseconds){return timers.filter(timer=>timer.ms===milliseconds&&!timer.cancelled)}
+async function runTimer(timer){timer.cancelled=true;await timer.fn();await Promise.resolve()}
+function state(expression){return vm.runInContext(expression,context)}
 (async()=>{
  await context.restoreSession();
  assert.deepStrictEqual(registered,{url:'/bus/scanner/sw.js',scope:'/bus/scanner/'});
@@ -44,7 +47,93 @@ vm.createContext(context);vm.runInContext(script,context);
    result.allowed?null:{...saved,state:'rejected',reason:result.reason});
  await context.verifyCode('valid-fixture');assert(nodes.result.className.includes('good'));assert(nodes.resultTitle.textContent.includes('Посадка разрешена'));assert(nodes.resultCard.textContent.includes('123456'));
  nodes.langBtn.events.click();assert(nodes.resultTitle.textContent.includes('Binişe izin verildi'));assert(nodes.resultDetail.textContent.includes('Kamp → Mağaza'));
- const expiry=timers.find(x=>x.ms===5000);assert(expiry);expiry.fn();assert(nodes.result.className.includes('bad'));
+ const expiry=timers.find(x=>x.ms===5000);assert(expiry);expiry.fn();assert.equal(state('last.reason'),'recorded');assert(nodes.resultCard.textContent.includes('123456'));
+ // A successful camera scan keeps its result and starts the next scan after two seconds.
+ state('clearTimeout(retryTimer);retryTimer=null'); // Discard the bootstrap retry from the no-storage fixture.
+ const admitted={...answer,remaining_ms:10000};
+ await context.startCamera('qr');
+ const cameraStream=state('stream');
+ await context.verifyCode('camera-first');
+ assert.equal(state('scanning'),false);
+ assert.equal(state('stream'),cameraStream);
+ assert.equal(nodes.stopBtn.hidden,false,'The camera must remain stoppable during the pause');
+ assert.equal(activeTimers(2000).length,1);
+ assert.equal(nodes.result.hidden,false);
+ await runTimer(activeTimers(2000)[0]);
+ assert.equal(state('scanning'),true);
+ assert.equal(state('stream'),cameraStream);
+ assert(nodes.resultCard.textContent.includes('123456'));
+ assert(nodes.resultTitle.textContent.includes('Binişe izin verildi'));
+ context.frameCodes=['camera-first'];
+ state('detector={detect:async()=>frameCodes.map(rawValue=>({rawValue}))}');
+ nodes.video.readyState=2;
+ const beforeRepeatedQr=posts;
+ await context.readFrame();
+ assert.equal(posts,beforeRepeatedQr,'A QR left in the frame must not submit another boarding');
+ assert.equal(state('scanning'),true);
+ nodes.video.readyState=0;state('detector=null');
+ // Stop cancels both a waiting restart and a restart scheduled by a late response.
+ await context.verifyCode('camera-stop');
+ nodes.stopBtn.events.click();
+ assert.equal(activeTimers(2000).length,0);
+ assert.equal(state('scanning'),false);
+ assert.equal(state('stream'),null);
+ assert(nodes.resultCard.textContent.includes('123456'));
+ await context.startCamera('qr');
+ const cameraFetch=context.fetch;
+ let respondToScan;
+ context.fetch=(url,options)=>url.endsWith('/boardings')?new Promise(resolve=>{
+  respondToScan=()=>resolve({ok:true,status:200,json:async()=>({...admitted,event_id:JSON.parse(options.body).event_id})});
+ }):cameraFetch(url,options);
+ const slowScan=context.verifyCode('camera-slow');
+ while(!respondToScan)await Promise.resolve();
+ nodes.stopBtn.events.click();respondToScan();await slowScan;
+ assert.equal(activeTimers(2000).length,0,'A response after Stop must not restart the camera');
+ assert.equal(state('stream'),null);
+ context.fetch=cameraFetch;
+ await context.startCamera('qr');await context.verifyCode('camera-switch');
+ await context.selectScanner('pass');
+ assert.equal(activeTimers(2000).length,0);
+ assert.equal(state('scanMode'),'pass');assert.equal(state('scanning'),true);
+ nodes.stopBtn.events.click();
+ await context.startCamera('qr');await context.verifyCode('camera-change-driver');
+ nodes.pinBtn.events.click();
+ assert.equal(activeTimers(2000).length,0);assert.equal(state('stream'),null);
+ await context.restoreSession();
+ await context.startCamera('qr');await context.verifyCode('camera-hide');
+ context.document.hidden=true;visibility();
+ assert.equal(activeTimers(2000).length,0);
+ assert.equal(state('scanning'),false);assert.equal(state('stream'),null);
+ context.document.hidden=false;
+ // Exercise OCR through its normal entry point so the pending request cannot block the next passenger.
+ nodes.video.videoWidth=1280;nodes.video.videoHeight=720;
+ nodes.video.getBoundingClientRect=()=>({width:640,height:360});
+ nodes.scanFrame.getBoundingClientRect=()=>({width:480,height:100});
+ nodes.canvas.getContext=()=>({drawImage(){}});
+ nodes.canvas.toBlob=callback=>callback({});
+ context.fetch=(url,options)=>url.endsWith('/read-pass')?
+  Promise.resolve({ok:true,status:200,json:async()=>({card:'123456'})}):cameraFetch(url,options);
+ await context.startCamera('pass');nodes.video.readyState=2;
+ await context.readPass();
+ assert.equal(state('passRequest'),null,'OCR must release its completed request before the next scan');
+ assert.equal(state('scanning'),false);assert.equal(state('stream')!==null,true);
+ assert(nodes.resultCard.textContent.includes('123456'));
+ nodes.video.readyState=0;
+ await runTimer(activeTimers(2000).at(-1));
+ assert.equal(state('scanMode'),'pass');assert.equal(state('scanning'),true);
+ assert(nodes.resultCard.textContent.includes('123456'));
+ const beforeRepeatedPass=posts;
+ nodes.video.readyState=2;await context.readPass();
+ assert.equal(posts,beforeRepeatedPass,'An unchanged pass must not submit another boarding');
+ assert.equal(state('scanning'),true);nodes.video.readyState=0;
+ nodes.stopBtn.events.click();context.fetch=cameraFetch;
+ // A rejected scan and manual entry with the camera off must never turn the camera on.
+ answer={allowed:false,reason:'outside_window',card:'123456',legs:[]};
+ await context.startCamera('qr');await context.verifyCode('camera-denied');
+ assert.equal(activeTimers(2000).length,0);assert.equal(state('scanning'),false);
+ nodes.stopBtn.events.click();answer=admitted;
+ nodes.manualInput.value='123456';await context.verifyCard();
+ assert.equal(activeTimers(2000).length,0);assert.equal(state('stream'),null);
  // Trigger the original ten-second abort while the device still reports online.
  const workingFetch=context.fetch;
  let timedOutRequest;
@@ -94,5 +183,5 @@ vm.createContext(context);vm.runInContext(script,context);
  while(!resolveLogin)await Promise.resolve();
  assert.strictEqual(nodes.loginPassword.value,'');const logout=context.signOut();resolveLogin({ok:true,status:200,json:async()=>({id:2,login:'driver02',display_name:'BUS 02'})});await Promise.all([login,logout]);
  assert.strictEqual(vm.runInContext('currentDriver',context),null);assert(nodes.loginPanel.hidden===false);assert(authCalls.at(-1).endsWith('/logout'));
- console.log('PASS: scanner RU/TR results, expiry, offline, camera/verification races and login/logout ordering');
+ console.log('PASS: scanner RU/TR results, two-second QR/OCR restart, preserved result, duplicate suppression, Stop/mode/visibility races, offline and login/logout ordering');
 })().catch(e=>{console.error(e);process.exit(1)});

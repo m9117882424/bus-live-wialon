@@ -79,6 +79,28 @@ def manual_scan(page, card):
     page.locator('#manualBtn').click()
 
 
+def scanner_positions(page):
+    return {button: page.locator('#' + button).bounding_box() for button in ('scanBtn', 'passBtn')}
+
+
+def assert_scanner_positions(page, expected):
+    for button, position in scanner_positions(page).items():
+        assert position is not None
+        for axis in ('x', 'y'):
+            assert abs(position[axis] - expected[button][axis]) < 1, (button, position, expected[button])
+
+
+def assert_single_screen(page):
+    dimensions = page.evaluate('''() => ({
+        height: document.documentElement.scrollHeight,
+        width: document.documentElement.scrollWidth,
+        viewportHeight: window.innerHeight,
+        viewportWidth: window.innerWidth
+    })''')
+    assert dimensions['height'] <= dimensions['viewportHeight'] + 1, dimensions
+    assert dimensions['width'] <= dimensions['viewportWidth'] + 1, dimensions
+
+
 def awaited_rows(page, owner):
     return page.evaluate('id => readQueue(id)', owner)
 
@@ -104,7 +126,7 @@ def browse(playwright, profile, origin, database):
     def open_scanner(offline=False):
         browser = playwright.chromium.launch_persistent_context(
             profile, executable_path=os.environ.get('CHROMIUM_PATH'),
-            offline=offline, headless=True)
+            offline=offline, headless=True, viewport={'width': 360, 'height': 640})
         page = browser.pages[0]
         page.on('pageerror', lambda error: errors.append(str(error)))
         page.on('request', lambda request: requests_after_close.append(request.post_data_json)
@@ -157,8 +179,15 @@ def browse(playwright, profile, origin, database):
             route.abort('connectionreset')
 
         page.route('**' + RECORD_PATH, disconnect)
+        controls_before_result = scanner_positions(page)
         manual_scan(page, KNOWN_ACK)
         expect(page.locator('#result.good')).to_be_visible()
+        assert_scanner_positions(page, controls_before_result)
+        assert_single_screen(page)
+        page.locator('#langBtn').click()
+        expect(page.locator('#resultTitle')).to_have_text('✓ Binişe izin verildi!')
+        assert_single_screen(page)
+        page.locator('#langBtn').click()
         manual_scan(page, UNCACHED_ACK)
         expect(page.locator('#result.wait')).to_have_text('Нет интернета')
         assert set(submitted) == {KNOWN_ACK, UNCACHED_ACK}
@@ -182,9 +211,35 @@ def browse(playwright, profile, origin, database):
         expect(page.locator('#result.good')).to_be_visible()
         expect(page.locator('#resultCard')).to_contain_text(MANUAL)
         assert 'Нет интернета' not in page.locator('body').inner_text()
+        # Keep a real video element running with blank synthetic frames. The scan
+        # itself still uses the actual archived ticket and durable IndexedDB grant.
+        page.evaluate('''async () => {
+            const fixture = document.createElement('canvas');
+            fixture.width = 640;
+            fixture.height = 480;
+            const feed = fixture.captureStream(4);
+            fixture.getContext('2d').fillRect(0, 0, 640, 480);
+            navigator.mediaDevices.getUserMedia = async () => feed;
+            await startCamera('qr');
+        }''')
+        controls_before_camera_result = scanner_positions(page)
         page.evaluate('qr => verifyCode(qr)', qr)
         expect(page.locator('#result.good')).to_be_visible()
         expect(page.locator('#resultDetail')).to_contain_text('Магазин → Камп')
+        assert page.evaluate('scanning') is False
+        assert_scanner_positions(page, controls_before_camera_result)
+        assert_single_screen(page)
+        page.wait_for_timeout(1000)
+        assert page.evaluate('scanning') is False
+        page.wait_for_function('() => scanning', timeout=4000)
+        expect(page.locator('#result.good')).to_be_visible()
+        expect(page.locator('#resultCard')).to_contain_text(ROUND_TRIP)
+        assert_scanner_positions(page, controls_before_camera_result)
+        page.locator('#langBtn').click()
+        assert_single_screen(page)
+        page.locator('#langBtn').click()
+        page.locator('#stopBtn').click()
+        expect(page.locator('#resultCard')).to_contain_text(ROUND_TRIP)
         assert 'Нет интернета' not in page.locator('body').inner_text()
         capture_end = page.evaluate('new Date().toISOString()')
         rows = awaited_rows(page, driver_id)

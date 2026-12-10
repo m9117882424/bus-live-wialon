@@ -1,5 +1,5 @@
 // Only this public shell is available offline. Session and boarding requests go to the server.
-const cacheName = 'bus-scanner-shell-v1';
+const cacheName = 'bus-scanner-shell-v2';
 const page = '/bus/scanner/';
 const assets = new Set([page, '/bus/logo.png', page + 'jsQR.js', page + 'manifest.webmanifest',
   page + 'icon-192.png', page + 'icon-512.png']);
