@@ -101,6 +101,32 @@ def assert_single_screen(page):
     assert dimensions['width'] <= dimensions['viewportWidth'] + 1, dimensions
 
 
+def assert_camera_frame_geometry(page):
+    original_viewport = page.viewport_size
+    camera = page.locator('#camera')
+    original_pass_mode = camera.evaluate("node => node.classList.contains('pass')")
+    try:
+        for width, height in [(320, 568), (360, 640), (393, 790), (390, 844), (1440, 900)]:
+            page.set_viewport_size({'width': width, 'height': height})
+            for pass_mode in (False, True):
+                camera.evaluate("(node, enabled) => node.classList.toggle('pass', enabled)", pass_mode)
+                view = camera.bounding_box()
+                frame = page.locator('#scanFrame').bounding_box()
+                details = {'viewport': (width, height), 'pass_mode': pass_mode, 'camera': view, 'frame': frame}
+                assert view and frame and frame['width'] > 0 and frame['height'] > 0, details
+                if pass_mode:
+                    assert frame['width'] > 2 * frame['height'], details
+                else:
+                    assert abs(frame['width'] - frame['height']) < 1, details
+                for axis, size in [('x', 'width'), ('y', 'height')]:
+                    assert frame[axis] >= view[axis] - 1, details
+                    assert frame[axis] + frame[size] <= view[axis] + view[size] + 1, details
+                    assert abs(frame[axis] + frame[size] / 2 - view[axis] - view[size] / 2) < 1, details
+    finally:
+        camera.evaluate("(node, enabled) => node.classList.toggle('pass', enabled)", original_pass_mode)
+        page.set_viewport_size(original_viewport)
+
+
 def awaited_rows(page, owner):
     return page.evaluate('id => readQueue(id)', owner)
 
@@ -222,6 +248,7 @@ def browse(playwright, profile, origin, database):
             navigator.mediaDevices.getUserMedia = async () => feed;
             await startCamera('qr');
         }''')
+        assert_camera_frame_geometry(page)
         controls_before_camera_result = scanner_positions(page)
         page.evaluate('qr => verifyCode(qr)', qr)
         expect(page.locator('#result.good')).to_be_visible()
